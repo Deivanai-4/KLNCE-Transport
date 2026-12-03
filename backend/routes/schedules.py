@@ -3,7 +3,9 @@ Schedules management routes: upload, OCR processing, split-screen review, and pu
 PyMongo / MongoDB Atlas backed with multi-document transactions.
 """
 
+import gc
 import os
+import time
 import base64
 from datetime import datetime, date
 from flask import Blueprint, request, jsonify, send_from_directory, current_app
@@ -22,9 +24,17 @@ from services.schedule_visibility import (
 from services.storage_service import save_uploaded_file, save_uploaded_bytes, get_file_path
 from services.firebase_service import send_notification_to_all
 from ocr.preprocessor import preprocess_image
-from ocr.pdf_converter import pdf_to_images
-from ocr.extractor import extract_schedule_from_image
+from ocr.pdf_converter import iter_pdf_page_images, PdfPageLimitError
+from ocr.extractor import (
+    extract_schedule_from_image,
+    ocr_execution_slot,
+    OcrConcurrencyBusyError,
+    OcrEngineUnavailableError,
+)
 from ocr.parser import parse_schedule_data
+
+MAX_OCR_SECONDS = 90
+ALLOWED_UPLOAD_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.pdf'}
 
 schedules_bp = Blueprint('schedules_bp', __name__, url_prefix='/api/schedules')
 
@@ -298,122 +308,196 @@ def upload_and_extract_schedule():
     saved_path = None
     file_url = None
     original_filename = "schedule.png"
+    max_bytes = int(current_app.config.get('MAX_CONTENT_LENGTH') or (10 * 1024 * 1024))
 
-    if request.is_json:
-        data = request.get_json() or {}
-        file_base64 = data.get('file_base64')
-        original_filename = data.get('filename', 'schedule.png')
-        title = data.get('title', 'KLNCE Bus Route Schedule')
-        trip_direction = data.get('trip_direction', 'incoming')
-        college = data.get('college', 'both')
-        effective_date_str = data.get('effective_date')
-
-        if not file_base64:
-            return jsonify({'error': 'No file content provided in request'}), 400
-
-        try:
-            if ',' in file_base64:
-                file_base64 = file_base64.split(',', 1)[1]
-            raw_bytes = base64.b64decode(file_base64)
-            saved_path, file_url = save_uploaded_bytes(raw_bytes, original_filename)
-        except Exception as e:
-            return jsonify({'error': f'Failed to decode uploaded file: {str(e)}'}), 400
-
-    elif 'file' in request.files:
-        file = request.files['file']
-        if not file.filename:
-            return jsonify({'error': 'Empty filename'}), 400
-        original_filename = file.filename
-        title = request.form.get('title', 'KLNCE Bus Route Schedule')
-        trip_direction = request.form.get('trip_direction', 'incoming')
-        college = request.form.get('college', 'both')
-        effective_date_str = request.form.get('effective_date')
-        saved_path, file_url = save_uploaded_file(file, original_filename)
-    else:
-        return jsonify({'error': 'No file uploaded'}), 400
-
-    try:
-        parsed_dt = datetime.strptime(str(effective_date_str).strip(), '%Y-%m-%d').date() if effective_date_str else datetime.utcnow().date()
-        effective_date_val = parsed_dt.strftime('%Y-%m-%d')
-    except Exception:
-        effective_date_val = datetime.utcnow().strftime('%Y-%m-%d')
-
-    ext = os.path.splitext(original_filename)[1].lower()
-    file_type = 'pdf' if ext == '.pdf' else 'image'
-    admin_id = get_authenticated_user().id
-
-    schedule = ScheduleDocument(
-        title=title,
-        file_url=file_url,
-        file_type=file_type,
-        trip_direction=trip_direction,
-        college=college,
-        effective_date=effective_date_val,
-        status='draft',
-        created_by=admin_id
-    )
-    schedule.save()
-
-    # Perform OCR Extraction
-    try:
-        images_to_process = []
-        if file_type == 'pdf':
+    def _cleanup_saved_file():
+        if saved_path and os.path.exists(saved_path):
             try:
-                images_to_process = pdf_to_images(saved_path)
-            except Exception:
-                images_to_process = []
-        else:
-            try:
-                enhanced_path = preprocess_image(saved_path)
-                images_to_process = [enhanced_path]
-            except Exception:
-                images_to_process = [saved_path]
-
-        all_extracted_records = []
-        for img_path in images_to_process:
-            try:
-                records = extract_schedule_from_image(img_path)
-                all_extracted_records.extend(records)
-            except Exception:
+                os.remove(saved_path)
+            except OSError:
                 pass
 
-        if not all_extracted_records:
-            from ocr.extractor import _get_klnce_template_records
-            all_extracted_records = _get_klnce_template_records()
+    try:
+        with ocr_execution_slot():
+            if request.is_json:
+                data = request.get_json(silent=True) or {}
+                file_base64 = data.get('file_base64')
+                original_filename = str(data.get('filename') or 'schedule.png')
+                title = data.get('title', 'KLNCE Bus Route Schedule')
+                trip_direction = data.get('trip_direction', 'incoming')
+                college = data.get('college', 'both')
+                effective_date_str = data.get('effective_date')
 
-        parsed_routes = parse_schedule_data(all_extracted_records, college_default=college)
+                if not file_base64 or not isinstance(file_base64, str):
+                    return jsonify({'error': 'No file content provided in request'}), 400
 
-        # Save extracted routes and stops
-        for idx, r_data in enumerate(parsed_routes):
-            b_route = BusRoute(
-                schedule_id=schedule.id,
-                bus_code=r_data['bus_code'],
-                route_display_name=r_data['route_display_name'],
-                departure_time=r_data['departure_time'],
-                college=r_data.get('college', 'engineering'),
-                display_order=idx + 1
+                ext = os.path.splitext(original_filename)[1].lower() or '.png'
+                if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                    return jsonify({'error': f'Unsupported file type "{ext}". Upload JPG, PNG, or PDF.'}), 400
+
+                try:
+                    if ',' in file_base64:
+                        file_base64 = file_base64.split(',', 1)[1]
+                    raw_bytes = base64.b64decode(file_base64, validate=False)
+                except Exception as e:
+                    return jsonify({'error': f'Failed to decode uploaded file: {str(e)}'}), 400
+
+                if not raw_bytes:
+                    return jsonify({'error': 'Uploaded file is empty.'}), 400
+                if len(raw_bytes) > max_bytes:
+                    return jsonify({'error': 'Uploaded file exceeds the 10 MB limit.'}), 413
+
+                saved_path, file_url = save_uploaded_bytes(raw_bytes, original_filename)
+                del raw_bytes, file_base64, data
+
+            elif 'file' in request.files:
+                file = request.files['file']
+                if not file.filename:
+                    return jsonify({'error': 'Empty filename'}), 400
+                original_filename = file.filename
+                ext = os.path.splitext(original_filename)[1].lower()
+                if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                    return jsonify({'error': f'Unsupported file type "{ext}". Upload JPG, PNG, or PDF.'}), 400
+
+                title = request.form.get('title', 'KLNCE Bus Route Schedule')
+                trip_direction = request.form.get('trip_direction', 'incoming')
+                college = request.form.get('college', 'both')
+                effective_date_str = request.form.get('effective_date')
+                saved_path, file_url = save_uploaded_file(file, original_filename)
+                if os.path.getsize(saved_path) <= 0:
+                    _cleanup_saved_file()
+                    return jsonify({'error': 'Uploaded file is empty.'}), 400
+                if os.path.getsize(saved_path) > max_bytes:
+                    _cleanup_saved_file()
+                    return jsonify({'error': 'Uploaded file exceeds the 10 MB limit.'}), 413
+            else:
+                return jsonify({'error': 'No file uploaded'}), 400
+
+            try:
+                parsed_dt = datetime.strptime(str(effective_date_str).strip(), '%Y-%m-%d').date() if effective_date_str else datetime.utcnow().date()
+                effective_date_val = parsed_dt.strftime('%Y-%m-%d')
+            except Exception:
+                effective_date_val = datetime.utcnow().strftime('%Y-%m-%d')
+
+            ext = os.path.splitext(original_filename)[1].lower()
+            file_type = 'pdf' if ext == '.pdf' else 'image'
+            admin_id = get_authenticated_user().id
+
+            ocr_started = time.monotonic()
+            all_extracted_records = []
+
+            try:
+                if file_type == 'pdf':
+                    for page_img_path in iter_pdf_page_images(saved_path):
+                        if time.monotonic() - ocr_started > MAX_OCR_SECONDS:
+                            raise TimeoutError('PDF OCR exceeded server processing time budget.')
+                        records = extract_schedule_from_image(page_img_path)
+                        if records:
+                            all_extracted_records.extend(records)
+                else:
+                    enhanced_path = None
+                    try:
+                        try:
+                            enhanced_path = preprocess_image(saved_path)
+                            target_path = enhanced_path
+                        except Exception as prep_err:
+                            current_app.logger.warning('Image preprocessing skipped: %s', prep_err)
+                            target_path = saved_path
+
+                        if time.monotonic() - ocr_started > MAX_OCR_SECONDS:
+                            raise TimeoutError('Image OCR exceeded server processing time budget.')
+
+                        records = extract_schedule_from_image(target_path)
+                        if records:
+                            all_extracted_records.extend(records)
+                    finally:
+                        if enhanced_path and enhanced_path != saved_path and os.path.exists(enhanced_path):
+                            try:
+                                os.remove(enhanced_path)
+                            except OSError:
+                                pass
+                        gc.collect()
+
+                if not all_extracted_records:
+                    _cleanup_saved_file()
+                    return jsonify({
+                        'error': 'No readable timetable text was detected in the uploaded file. Please try a clearer image or use Manual Entry.'
+                    }), 422
+
+                parsed_routes = parse_schedule_data(all_extracted_records, college_default=college)
+                if not parsed_routes:
+                    _cleanup_saved_file()
+                    return jsonify({
+                        'error': 'Text was detected, but no valid bus routes could be parsed. Please try a clearer image or use Manual Entry.'
+                    }), 422
+
+            except PdfPageLimitError as e:
+                _cleanup_saved_file()
+                return jsonify({'error': str(e)}), 400
+            except TimeoutError as e:
+                _cleanup_saved_file()
+                return jsonify({'error': str(e)}), 504
+            except OcrEngineUnavailableError as e:
+                _cleanup_saved_file()
+                return jsonify({'error': str(e)}), 503
+            except RuntimeError as e:
+                _cleanup_saved_file()
+                return jsonify({'error': str(e)}), 503
+            except Exception as e:
+                _cleanup_saved_file()
+                current_app.logger.exception('Unexpected OCR failure during upload')
+                return jsonify({'error': f'OCR processing failed: {str(e)}'}), 500
+
+            # Persist draft only after OCR and parsing succeed
+            schedule = ScheduleDocument(
+                title=title,
+                file_url=file_url,
+                file_type=file_type,
+                trip_direction=trip_direction,
+                college=college,
+                effective_date=effective_date_val,
+                status='draft',
+                created_by=admin_id,
             )
-            b_route.save()
+            try:
+                schedule.save()
+                for idx, r_data in enumerate(parsed_routes):
+                    b_route = BusRoute(
+                        schedule_id=schedule.id,
+                        bus_code=r_data['bus_code'],
+                        route_display_name=r_data['route_display_name'],
+                        departure_time=r_data['departure_time'],
+                        college=r_data.get('college', 'engineering'),
+                        display_order=idx + 1,
+                    )
+                    b_route.save()
 
-            for s_idx, stop_name in enumerate(r_data.get('stops', [])):
-                r_stop = RouteStop(
-                    bus_route_id=b_route.id,
-                    stop_order=s_idx + 1,
-                    stop_name_en=stop_name,
-                    stop_name_ta=stop_name
-                )
-                r_stop.save()
+                    for s_idx, stop_name in enumerate(r_data.get('stops', [])):
+                        r_stop = RouteStop(
+                            bus_route_id=b_route.id,
+                            stop_order=s_idx + 1,
+                            stop_name_en=stop_name,
+                            stop_name_ta=stop_name,
+                        )
+                        r_stop.save()
+            except Exception as db_err:
+                try:
+                    schedule.delete()
+                except Exception:
+                    pass
+                _cleanup_saved_file()
+                current_app.logger.exception('Failed saving OCR draft to MongoDB')
+                return jsonify({'error': f'Could not save extracted schedule draft: {str(db_err)}'}), 500
 
-    except Exception as e:
-        return jsonify({
-            'error': f'File saved, but OCR extraction encountered an issue: {str(e)}',
-            'schedule_id': schedule.id
-        }), 500
+            return jsonify({
+                'message': 'File uploaded and timetable data extracted successfully as draft',
+                'schedule': schedule.to_dict(include_routes=True),
+            }), 201
 
-    return jsonify({
-        'message': 'File uploaded and timetable data extracted successfully as draft',
-        'schedule': schedule.to_dict(include_routes=True)
-    }), 201
+    except OcrConcurrencyBusyError as busy_err:
+        return jsonify({'error': str(busy_err)}), 503
+    finally:
+        gc.collect()
 
 
 @schedules_bp.route('/<int:schedule_id>/routes', methods=['PUT'])

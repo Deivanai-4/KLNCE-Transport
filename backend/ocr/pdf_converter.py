@@ -1,17 +1,31 @@
 """
 PDF to Image converter utility using pdf2image.
-Extracts individual pages from uploaded schedule PDFs for OCR processing.
+Converts schedule PDFs one page at a time with bounded DPI and page count.
 """
 
+import gc
 import os
 import tempfile
-from typing import List
+import uuid
+from typing import Iterator, List
+
+DEFAULT_PDF_DPI = 150
+MAX_PDF_PAGES = 5
 
 
-def pdf_to_images(pdf_path: str, output_dir: str = None, dpi: int = 300) -> List[str]:
+class PdfPageLimitError(ValueError):
+    """Raised when an uploaded PDF exceeds MAX_PDF_PAGES."""
+
+
+def iter_pdf_page_images(
+    pdf_path: str,
+    output_dir: str = None,
+    dpi: int = DEFAULT_PDF_DPI,
+    max_pages: int = MAX_PDF_PAGES,
+) -> Iterator[str]:
     """
-    Converts each page of a PDF file into high-resolution PNG image.
-    Returns a list of absolute file paths to the generated images.
+    Yields one temporary PNG file path at a time for each PDF page, cleaning up
+    every temporary page file as soon as the caller moves to the next page.
     """
     if not os.path.exists(pdf_path):
         raise FileNotFoundError(f"PDF file not found at: {pdf_path}")
@@ -20,20 +34,169 @@ def pdf_to_images(pdf_path: str, output_dir: str = None, dpi: int = 300) -> List
         output_dir = tempfile.gettempdir()
     os.makedirs(output_dir, exist_ok=True)
 
-    image_paths = []
     try:
         from pdf2image import convert_from_path
-        pages = convert_from_path(pdf_path, dpi=dpi)
-        base_name = os.path.splitext(os.path.basename(pdf_path))[0]
+    except ImportError as exc:
+        raise RuntimeError(
+            "pdf2image library is required to process PDF schedules. Install poppler and pdf2image."
+        ) from exc
 
-        for i, page in enumerate(pages):
-            out_file = os.path.join(output_dir, f"{base_name}_page_{i + 1}.png")
-            page.save(out_file, 'PNG')
+    try:
+        from pdf2image import pdfinfo_from_path
+        info = pdfinfo_from_path(pdf_path)
+        total_pages = int(info.get("Pages", 0)) if isinstance(info, dict) else 0
+    except Exception:
+        total_pages = 0
+
+    if total_pages > max_pages:
+        raise PdfPageLimitError(
+            f"PDF has {total_pages} pages; maximum supported for OCR is {max_pages} pages."
+        )
+
+    base_name = os.path.splitext(os.path.basename(pdf_path))[0]
+    run_id = uuid.uuid4().hex[:8]
+    page_limit = total_pages if total_pages > 0 else max_pages + 1
+
+    for page_num in range(1, page_limit + 1):
+        try:
+            pages = convert_from_path(
+                pdf_path,
+                dpi=dpi,
+                first_page=page_num,
+                last_page=page_num,
+            )
+        except PdfPageLimitError:
+            raise
+        except Exception as exc:
+            if page_num == 1:
+                raise RuntimeError(f"Failed to convert PDF to images: {exc}") from exc
+            break
+
+        if not pages:
+            break
+
+        if page_num > max_pages:
+            for p in pages:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+            del pages
+            raise PdfPageLimitError(
+                f"PDF exceeds maximum supported limit of {max_pages} pages for OCR."
+            )
+
+        out_file = os.path.join(output_dir, f"{base_name}_{run_id}_page_{page_num}.png")
+        try:
+            page = pages[0]
+            try:
+                page.save(out_file, 'PNG')
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            del pages
+            gc.collect()
+            yield out_file
+        finally:
+            if os.path.exists(out_file):
+                try:
+                    os.remove(out_file)
+                except OSError:
+                    pass
+            gc.collect()
+
+
+def pdf_to_images(
+    pdf_path: str,
+    output_dir: str = None,
+    dpi: int = DEFAULT_PDF_DPI,
+    max_pages: int = MAX_PDF_PAGES,
+) -> List[str]:
+    """
+    Converts each page of a PDF file into a PNG image one page at a time.
+    Caller is responsible for removing the returned temporary PNG files.
+    """
+    if not os.path.exists(pdf_path):
+        raise FileNotFoundError(f"PDF file not found at: {pdf_path}")
+
+    if output_dir is None:
+        output_dir = tempfile.gettempdir()
+    os.makedirs(output_dir, exist_ok=True)
+
+    try:
+        from pdf2image import convert_from_path
+    except ImportError as exc:
+        raise RuntimeError(
+            "pdf2image library is required to process PDF schedules. Install poppler and pdf2image."
+        ) from exc
+
+    try:
+        from pdf2image import pdfinfo_from_path
+        info = pdfinfo_from_path(pdf_path)
+        total_pages = int(info.get("Pages", 0)) if isinstance(info, dict) else 0
+    except Exception:
+        total_pages = 0
+
+    if total_pages > max_pages:
+        raise PdfPageLimitError(
+            f"PDF has {total_pages} pages; maximum supported for OCR is {max_pages} pages."
+        )
+
+    base_name = os.path.splitext(os.path.basename(pdf_path))[0]
+    run_id = uuid.uuid4().hex[:8]
+    image_paths: List[str] = []
+    page_limit = total_pages if total_pages > 0 else max_pages + 1
+
+    try:
+        for page_num in range(1, page_limit + 1):
+            try:
+                pages = convert_from_path(
+                    pdf_path,
+                    dpi=dpi,
+                    first_page=page_num,
+                    last_page=page_num,
+                )
+            except Exception as exc:
+                if page_num == 1:
+                    raise RuntimeError(f"Failed to convert PDF to images: {exc}") from exc
+                break
+
+            if not pages:
+                break
+
+            if page_num > max_pages:
+                for p in pages:
+                    try:
+                        p.close()
+                    except Exception:
+                        pass
+                del pages
+                raise PdfPageLimitError(
+                    f"PDF exceeds maximum supported limit of {max_pages} pages for OCR."
+                )
+
+            out_file = os.path.join(output_dir, f"{base_name}_{run_id}_page_{page_num}.png")
+            page = pages[0]
+            try:
+                page.save(out_file, 'PNG')
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            del pages
+            gc.collect()
             image_paths.append(out_file)
 
         return image_paths
-    except ImportError:
-        raise RuntimeError("pdf2image library is required to process PDF schedules. Install poppler and pdf2image.")
-    except Exception as exc:
-        raise RuntimeError(f"Failed to convert PDF to images: {str(exc)}")
+    except Exception:
+        for p in image_paths:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        raise
 

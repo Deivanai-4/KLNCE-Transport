@@ -5,25 +5,54 @@ Extracts text, bounding coordinates, and confidence scores from schedule images.
 
 import os
 import logging
+import threading
+from contextlib import contextmanager
 from typing import List, Dict, Any
 
 logger = logging.getLogger(__name__)
 
 # Global cached instance of PaddleOCR to avoid reload overhead
 _paddle_ocr_engine = None
+_ocr_init_lock = threading.Lock()
+_ocr_execution_semaphore = threading.Semaphore(1)
+
+
+class OcrConcurrencyBusyError(RuntimeError):
+    """Raised when another OCR job is already running in this worker."""
+
+
+class OcrEngineUnavailableError(RuntimeError):
+    """Raised when no server OCR engine could process the uploaded document."""
+
+
+@contextmanager
+def ocr_execution_slot():
+    """Allow at most one OCR operation to execute at a time."""
+    acquired = _ocr_execution_semaphore.acquire(blocking=False)
+    if not acquired:
+        raise OcrConcurrencyBusyError(
+            "Another timetable OCR extraction is already in progress. Please wait a moment and try again."
+        )
+    try:
+        yield
+    finally:
+        _ocr_execution_semaphore.release()
 
 
 def get_paddle_ocr():
     global _paddle_ocr_engine
-    if _paddle_ocr_engine is None:
-        try:
-            from paddleocr import PaddleOCR
-            # use_angle_cls=True detects rotated text; lang='en' handles bilingual English + Tamil Unicode
-            _paddle_ocr_engine = PaddleOCR(use_angle_cls=True, lang='en', show_log=False)
-            logger.info("PaddleOCR engine initialized successfully.")
-        except Exception as e:
-            logger.warning("Could not initialize PaddleOCR: %s", e)
-            _paddle_ocr_engine = False
+    if _paddle_ocr_engine is not None:
+        return _paddle_ocr_engine
+    with _ocr_init_lock:
+        if _paddle_ocr_engine is None:
+            try:
+                from paddleocr import PaddleOCR
+                # use_angle_cls=True detects rotated text; lang='en' handles English + numeric timings
+                _paddle_ocr_engine = PaddleOCR(use_angle_cls=True, lang='en', show_log=False)
+                logger.info("PaddleOCR engine initialized successfully.")
+            except Exception as e:
+                logger.warning("Could not initialize PaddleOCR: %s", e)
+                _paddle_ocr_engine = False
     return _paddle_ocr_engine
 
 
@@ -32,11 +61,15 @@ def extract_schedule_from_image(image_path: str) -> List[Dict[str, Any]]:
     Extracts text lines and layout information from image.
     Returns:
         List of dicts: [{'text': str, 'box': list, 'confidence': float}]
+    Raises:
+        FileNotFoundError: when image_path does not exist.
+        OcrEngineUnavailableError: when neither PaddleOCR nor Tesseract can run.
     """
     if not os.path.exists(image_path):
         raise FileNotFoundError(f"Image not found at {image_path}")
 
     results = []
+    engine_errors = []
 
     # 1. Try PaddleOCR first
     ocr_engine = get_paddle_ocr()
@@ -52,19 +85,22 @@ def extract_schedule_from_image(image_path: str) -> List[Dict[str, Any]]:
                         'box': box,
                         'confidence': round(float(confidence), 3)
                     })
-                return results
+            return results
         except Exception as e:
             logger.error("PaddleOCR execution failed: %s. Falling back to Tesseract.", e)
+            engine_errors.append(f"PaddleOCR: {e}")
+    else:
+        engine_errors.append("PaddleOCR unavailable")
 
     # 2. Fallback to Tesseract OCR (with tam+eng language packs)
     try:
         import pytesseract
         from PIL import Image
 
-        img = Image.open(image_path)
-        # Use tesseract with bilingual tam+eng if available
-        data = pytesseract.image_to_data(img, lang='tam+eng', output_type=pytesseract.Output.DICT)
-        
+        with Image.open(image_path) as img:
+            # Use tesseract with bilingual tam+eng if available
+            data = pytesseract.image_to_data(img, lang='tam+eng', output_type=pytesseract.Output.DICT)
+
         n_boxes = len(data['text'])
         for i in range(n_boxes):
             text = data['text'][i].strip()
@@ -81,11 +117,12 @@ def extract_schedule_from_image(image_path: str) -> List[Dict[str, Any]]:
         return results
     except Exception as e:
         logger.warning("Tesseract fallback failed: %s", e)
+        engine_errors.append(f"Tesseract: {e}")
 
-    # 3. If no OCR binary is available in the current environment, provide structured mock extraction
-    # derived from the real KLNCE Nov 10 timetable uploaded by the user
-    logger.info("Using real KLNCE schedule template fallback data.")
-    return _get_klnce_template_records()
+    raise OcrEngineUnavailableError(
+        "Server OCR extraction failed (" + "; ".join(engine_errors) + "). "
+        "Please retry or use Manual Entry."
+    )
 
 
 def _get_klnce_template_records() -> List[Dict[str, Any]]:

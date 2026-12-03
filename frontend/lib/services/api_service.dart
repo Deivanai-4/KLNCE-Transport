@@ -177,8 +177,9 @@ class ApiService {
 
   /// Sends a request with smart cold-start retrying on production.
   static Future<http.Response> _runWithFallback(
-    Future<http.Response> Function(String base) sendRequest,
-  ) async {
+    Future<http.Response> Function(String base) sendRequest, {
+    bool retryColdStart = true,
+  }) async {
     final targetUrl = baseUrl;
     final isProductionTarget = !AppConfig.isDevelopmentUrl(targetUrl);
 
@@ -199,7 +200,7 @@ class ApiService {
       debugPrint('[ApiService] Request to $targetUrl failed: $e');
 
       // ── Cold-start retry for production Render backend (up to 2 attempts) ──
-      if (isProductionTarget || targetUrl.contains('onrender.com')) {
+      if (retryColdStart && (isProductionTarget || targetUrl.contains('onrender.com'))) {
         statusNotifier.value = 'Server is waking up, please wait…';
         try {
           await Future.delayed(const Duration(seconds: 4));
@@ -225,8 +226,10 @@ class ApiService {
       }
 
       throw ApiException(
-        503,
-        'Unable to reach server at $targetUrl. Please check your network connection.',
+        e is TimeoutException ? 408 : 503,
+        e is TimeoutException
+            ? 'Request timed out while waiting for the server. Please try again.'
+            : 'Unable to reach server at $targetUrl. Please check your network connection.',
       );
     }
   }
@@ -275,24 +278,31 @@ class ApiService {
 
   // ── Standard authenticated CRUD methods ───────────────────────────────────
 
-  static Future<Map<String, dynamic>> get(String endpoint) async {
+  static Future<Map<String, dynamic>> get(
+    String endpoint, {
+    Duration? timeout,
+  }) async {
     final response = await _runWithFallback((base) async {
       return http
           .get(_uriFor(endpoint, base), headers: _buildHeaders(targetUrl: base))
-          .timeout(const Duration(seconds: 45));
-    });
+          .timeout(timeout ?? const Duration(seconds: 45));
+    }, retryColdStart: timeout == null);
     return _handleResponse(response);
   }
 
   static Future<Map<String, dynamic>> post(
-      String endpoint, Map<String, dynamic> body) async {
+    String endpoint,
+    Map<String, dynamic> body, {
+    Duration? timeout,
+    bool retryColdStart = true,
+  }) async {
     final bodyStr = jsonEncode(body);
     final response = await _runWithFallback((base) async {
       return http
           .post(_uriFor(endpoint, base),
               headers: _buildHeaders(targetUrl: base), body: bodyStr)
-          .timeout(const Duration(seconds: 45));
-    });
+          .timeout(timeout ?? const Duration(seconds: 45));
+    }, retryColdStart: retryColdStart);
     return _handleResponse(response);
   }
 
@@ -325,38 +335,67 @@ class ApiService {
     required String filePath,
     List<int>? fileBytes,
     String? fileName,
+    bool retryColdStart = true,
   }) async {
-    final uri = _uriFor(endpoint);
-    final request = http.MultipartRequest('POST', uri);
-    request.headers.addAll(_buildHeaders(isJson: false));
-    request.fields.addAll(fields);
-
-    if (fileBytes != null && fileName != null) {
-      request.files.add(http.MultipartFile.fromBytes(
-        fileParamName,
-        fileBytes,
-        filename: fileName,
-      ));
-    } else if (filePath.isNotEmpty) {
-      request.files.add(await http.MultipartFile.fromPath(
-        fileParamName,
-        filePath,
-      ));
+    final hasBytes = fileBytes != null && fileBytes.isNotEmpty;
+    final hasPath = filePath.isNotEmpty;
+    if (!hasBytes && !hasPath) {
+      throw ApiException(
+        400,
+        'Could not read the selected file. Please choose the file again.',
+      );
     }
 
-    final streamed = await request.send().timeout(
-      const Duration(seconds: 60),
-      onTimeout: () {
-        throw ApiException(408, 'Upload timed out. Check your connection.');
-      },
-    );
-    final response = await http.Response.fromStream(streamed);
+    final response = await _runWithFallback((base) async {
+      final request = http.MultipartRequest('POST', _uriFor(endpoint, base));
+      request.headers.addAll(_buildHeaders(isJson: false, targetUrl: base));
+      request.fields.addAll(fields);
+
+      if (hasBytes) {
+        request.files.add(http.MultipartFile.fromBytes(
+          fileParamName,
+          fileBytes,
+          filename: fileName ?? 'upload.bin',
+        ));
+      } else {
+        request.files.add(await http.MultipartFile.fromPath(
+          fileParamName,
+          filePath,
+          filename: (fileName != null && fileName.isNotEmpty) ? fileName : null,
+        ));
+      }
+
+      final streamed = await request.send().timeout(const Duration(seconds: 120));
+      return http.Response.fromStream(streamed)
+          .timeout(const Duration(seconds: 30));
+    }, retryColdStart: retryColdStart);
     return _handleResponse(response);
   }
 
   // ── Response handler ──────────────────────────────────────────────────────
 
   static Map<String, dynamic> _handleResponse(http.Response response) {
+    final contentType = response.headers['content-type'] ?? '';
+    final rawBody = response.body.trim();
+    final isHtml = contentType.contains('text/html') ||
+        rawBody.startsWith('<!DOCTYPE') ||
+        rawBody.startsWith('<html') ||
+        rawBody.contains('<head>');
+
+    if (isHtml) {
+      if (rawBody.contains('challenges.cloudflare.com') ||
+          rawBody.contains('Just a moment')) {
+        throw ApiException(
+          response.statusCode != 200 ? response.statusCode : 503,
+          'Cloudflare security verification required. The server is protected; please retry in a moment.',
+        );
+      }
+      throw ApiException(
+        response.statusCode != 200 ? response.statusCode : 502,
+        'The transport server returned an unexpected web page response (${response.statusCode}). The service may be starting up or undergoing maintenance. Please retry.',
+      );
+    }
+
     dynamic decoded;
     try {
       decoded = jsonDecode(response.body);

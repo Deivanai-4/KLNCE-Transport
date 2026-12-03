@@ -155,14 +155,19 @@ class ScheduleService extends ChangeNotifier {
       // This avoids http.MultipartRequest stream lockups on Flutter Web.
       if (fileBytes != null && fileBytes.isNotEmpty) {
         final b64 = base64Encode(fileBytes);
-        res = await ApiService.post('/schedules/upload', {
-          'title': title,
-          'trip_direction': tripDirection,
-          'college': college,
-          'effective_date': effectiveDate,
-          'file_base64': b64,
-          'filename': fileName ?? 'schedule.png',
-        });
+        res = await ApiService.post(
+          '/schedules/upload',
+          {
+            'title': title,
+            'trip_direction': tripDirection,
+            'college': college,
+            'effective_date': effectiveDate,
+            'file_base64': b64,
+            'filename': fileName ?? 'schedule.png',
+          },
+          timeout: const Duration(seconds: 120),
+          retryColdStart: false,
+        );
       } else {
         // Fallback for native mobile with local file path
         res = await ApiService.postMultipart(
@@ -177,6 +182,7 @@ class ScheduleService extends ChangeNotifier {
           filePath: filePath,
           fileBytes: fileBytes,
           fileName: fileName ?? 'schedule_upload.png',
+          retryColdStart: false,
         );
       }
 
@@ -190,8 +196,10 @@ class ScheduleService extends ChangeNotifier {
     } on ApiException catch (e) {
       _errorMessage = e.message;
     } catch (e) {
-      _errorMessage =
-          'Schedule upload & OCR processing failed: ${e.toString()}';
+      final raw = e.toString().replaceAll('Exception: ', '');
+      _errorMessage = (raw.contains('<!DOCTYPE') || raw.contains('<html'))
+          ? 'The server is waking up or temporarily unavailable. Please try again.'
+          : 'Schedule upload & OCR processing failed. Please try again.';
     } finally {
       _isLoading = false;
       notifyListeners();
