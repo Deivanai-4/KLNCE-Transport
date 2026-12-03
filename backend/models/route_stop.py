@@ -77,6 +77,7 @@ class RouteStop:
             "stop_name_en": self.stop_name_en,
             "stop_name_ta": self.stop_name_ta,
             "estimated_arrival_time": self.estimated_arrival_time,
+            "arrival_time": self.estimated_arrival_time,
             "master_stop_id": self.master_stop_id,
         }
 

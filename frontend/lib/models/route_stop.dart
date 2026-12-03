@@ -33,7 +33,8 @@ class RouteStop {
       stopOrder: json['stop_order'] as int? ?? 0,
       stopNameEn: json['stop_name_en'] as String? ?? '',
       stopNameTa: json['stop_name_ta'] as String?,
-      estimatedArrivalTime: json['estimated_arrival_time'] as String?,
+      estimatedArrivalTime:
+          (json['estimated_arrival_time'] ?? json['arrival_time'])?.toString(),
       masterStopId: json['master_stop_id'] as int?,
     );
   }

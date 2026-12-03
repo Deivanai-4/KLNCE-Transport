@@ -43,7 +43,8 @@ class BusRoute {
       id: json['id'] as int? ?? 0,
       scheduleId: json['schedule_id'] as int? ?? 0,
       busCode: json['bus_code'] as String? ?? '',
-      routeDisplayName: json['route_display_name'] as String?,
+      routeDisplayName:
+          (json['route_display_name'] ?? json['route_name'])?.toString(),
       departureTime: json['departure_time'] as String? ?? '08:00',
       college: json['college'] as String? ?? 'engineering',
       displayOrder: json['display_order'] as int? ?? 0,

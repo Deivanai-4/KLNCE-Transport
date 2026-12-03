@@ -90,6 +90,7 @@ class BusRoute:
             "schedule_id": self.schedule_id,
             "bus_code": self.bus_code,
             "route_display_name": self.route_display_name,
+            "route_name": self.route_display_name,
             "departure_time": self.departure_time,
             "college": self.college,
             "display_order": self.display_order,

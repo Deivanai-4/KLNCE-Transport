@@ -6,12 +6,14 @@ PyMongo / MongoDB Atlas backed.
 
 import re
 from flask import Blueprint, request, jsonify, current_app
+from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from pymongo.errors import PyMongoError
 from models.database import get_db
-from models.schedule import ScheduleDocument
+from models.schedule import ScheduleDocument, _format_date
 from models.bus_route import BusRoute, _doc_to_obj as _route_to_obj
 from models.route_stop import RouteStop, _doc_to_obj as _stop_to_obj
 from models.master_stop import MasterStop
+from models.user import User
 from services.schedule_visibility import ist_now, visibility_metadata
 
 buses_bp = Blueprint('buses_bp', __name__, url_prefix='/api/buses')
@@ -123,18 +125,86 @@ def get_bus_full_route(bus_code: str):
 
 @buses_bp.route('', methods=['GET'])
 def list_published_buses():
-    """Lists all buses currently operating under the published schedule."""
+    """
+    Lists buses currently operating under the published schedule.
+    Falls back to the latest published schedule containing routes if the active
+    IST slot has none (e.g. overnight or empty slot), and clearly identifies
+    the returned schedule's status, effective date, and fallback state.
+    Pass `?scope=all` (admin-only) to retrieve all stored bus_routes records.
+    """
     try:
-        schedule = ScheduleDocument.get_published()
-        if not schedule:
-            return jsonify({'buses': []}), 200
+        scope = request.args.get('scope', 'active').strip().lower()
+        db = get_db()
+        is_fallback = False
+        resolved_sched = None
 
-        routes = BusRoute.find_by_schedule(schedule.id)
+        if scope == 'all':
+            try:
+                verify_jwt_in_request()
+            except Exception:
+                return jsonify({'error': 'Admin authentication required for scope=all'}), 401
+
+            email = get_jwt_identity()
+            user = User.find_by_email(email) if email else None
+            if not user or not user.is_active or user.role != 'admin':
+                return jsonify({'error': 'Forbidden: Admin access required'}), 403
+
+            route_docs = list(
+                db['bus_routes'].find({}).sort([('schedule_id', -1), ('display_order', 1)])
+            )
+            routes = [_route_to_obj(doc) for doc in route_docs]
+            sched_map = {
+                s['_id']: s
+                for s in db['schedule_documents'].find(
+                    {},
+                    {
+                        '_id': 1,
+                        'title': 1,
+                        'status': 1,
+                        'trip_direction': 1,
+                        'effective_date': 1,
+                    },
+                )
+            }
+        else:
+            schedule = ScheduleDocument.get_published()
+            routes = BusRoute.find_by_schedule(schedule.id) if schedule else []
+            if routes and schedule:
+                resolved_sched = {
+                    'id': schedule.id,
+                    'title': schedule.title,
+                    'status': schedule.status,
+                    'effective_date': schedule.effective_date,
+                    'trip_direction': schedule.trip_direction,
+                    'is_fallback': False,
+                }
+            else:
+                # Fallback to most recent published schedule that actually has routes
+                pub_docs = list(
+                    db['schedule_documents']
+                    .find({'status': 'published'})
+                    .sort([('effective_date', -1), ('_id', -1)])
+                )
+                for p_doc in pub_docs:
+                    candidate_routes = BusRoute.find_by_schedule(p_doc['_id'])
+                    if candidate_routes:
+                        routes = candidate_routes
+                        is_fallback = True
+                        resolved_sched = {
+                            'id': int(p_doc['_id']),
+                            'title': p_doc.get('title', ''),
+                            'status': p_doc.get('status', 'published'),
+                            'effective_date': _format_date(p_doc.get('effective_date')) or '',
+                            'trip_direction': p_doc.get('trip_direction', ''),
+                            'is_fallback': True,
+                        }
+                        break
+            sched_map = {}
+
         if not routes:
-            return jsonify({'buses': []}), 200
+            return jsonify({'buses': [], 'total': 0, 'is_fallback': False}), 200
 
         route_ids = [r.id for r in routes]
-        db = get_db()
         all_stops = list(
             db['route_stops'].find({'bus_route_id': {'$in': route_ids}}).sort('stop_order', 1)
         )
@@ -147,9 +217,29 @@ def list_published_buses():
         for r in routes:
             d = r.to_dict(include_stops=False)
             d['stops'] = [s.to_dict() for s in stops_by_route.get(r.id, [])]
+            if scope == 'all':
+                sched_info = sched_map.get(r.schedule_id, {})
+                d['schedule_title'] = sched_info.get('title')
+                d['schedule_status'] = sched_info.get('status')
+                d['trip_direction'] = sched_info.get('trip_direction')
+                d['effective_date'] = _format_date(sched_info.get('effective_date'))
             buses_data.append(d)
 
-        return jsonify({'buses': buses_data}), 200
+        payload = {
+            'buses': buses_data,
+            'total': len(buses_data),
+            'is_fallback': is_fallback,
+        }
+        if resolved_sched is not None:
+            payload.update({
+                'schedule_id': resolved_sched['id'],
+                'schedule_title': resolved_sched['title'],
+                'schedule_status': resolved_sched['status'],
+                'effective_date': resolved_sched['effective_date'],
+                'trip_direction': resolved_sched['trip_direction'],
+                'schedule': resolved_sched,
+            })
+        return jsonify(payload), 200
     except PyMongoError:
         current_app.logger.exception('Failed to load published buses')
         return jsonify({'error': 'Could not load bus list. Please try again.'}), 500

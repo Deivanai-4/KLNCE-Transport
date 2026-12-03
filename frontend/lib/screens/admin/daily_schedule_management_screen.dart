@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../main.dart';
 import '../../models/daily_schedule.dart';
+import '../../services/api_service.dart';
 import '../../services/daily_schedule_service.dart';
 import '../../services/bus_service.dart';
 import 'announcement_composer_screen.dart';
@@ -34,8 +35,9 @@ class _DailyScheduleManagementScreenState
   // Editable bus items
   final List<_BusEntry> _buses = [];
 
-  // Route & Stop suggestions
+  // Route & Stop suggestions & active fleet
   List<String> _knownStopNames = [];
+  List<Map<String, dynamic>> _fleetBuses = [];
 
   @override
   void initState() {
@@ -55,6 +57,7 @@ class _DailyScheduleManagementScreenState
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadMasterStops();
+      _loadFleetBuses();
       _fetchScheduleForSelection();
 
       final svc =
@@ -78,6 +81,18 @@ class _DailyScheduleManagementScreenState
             .toList();
       });
     }
+  }
+
+  Future<void> _loadFleetBuses() async {
+    try {
+      final res = await ApiService.get('/buses');
+      final list = (res['buses'] as List<dynamic>?) ?? [];
+      if (mounted) {
+        setState(() {
+          _fleetBuses = list.cast<Map<String, dynamic>>();
+        });
+      }
+    } catch (_) {}
   }
 
   String get _dateStr => DateFormat('yyyy-MM-dd').format(_selectedDate);
@@ -127,18 +142,18 @@ class _DailyScheduleManagementScreenState
     final defaultDeparture =
         _selectedSession == 'morning' ? '07:00 AM' : '04:00 PM';
     final entry = _BusEntry(
-      busNumberCtrl: TextEditingController(text: 'S1'),
-      routeNameCtrl: TextEditingController(text: 'Route A'),
+      busNumberCtrl: TextEditingController(text: 'Bus 1'),
+      routeNameCtrl: TextEditingController(text: 'KLNCE Route 1'),
       departureTimeCtrl: TextEditingController(text: defaultDeparture),
     );
     entry.stops.add(_StopEntry(
-      nameCtrl: TextEditingController(text: 'Arapalayam'),
+      nameCtrl: TextEditingController(text: 'Periyar Bus Stand'),
       timeCtrl: TextEditingController(text: defaultDeparture),
     ));
     entry.stops.add(_StopEntry(
-      nameCtrl: TextEditingController(text: 'Periyar'),
+      nameCtrl: TextEditingController(text: 'KLNCE Campus'),
       timeCtrl: TextEditingController(
-          text: _selectedSession == 'morning' ? '07:15 AM' : '04:15 PM'),
+          text: _selectedSession == 'morning' ? '07:45 AM' : '04:45 PM'),
     ));
     _buses.add(entry);
   }
@@ -156,23 +171,288 @@ class _DailyScheduleManagementScreenState
     }
   }
 
-  void _addBus() {
+  Future<void> _importAllFleetBuses() async {
+    if (_fleetBuses.isEmpty) {
+      await _loadFleetBuses();
+    }
+    if (_fleetBuses.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No fleet buses found in the database.')),
+        );
+      }
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Pre-fill Fleet Buses?'),
+        content: Text(
+          'This will populate ${_fleetBuses.length} active fleet buses with their official routes and stops into this daily schedule.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.emerald),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Load Fleet', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm != true || !mounted) return;
+
+    for (final old in _buses) {
+      old.dispose();
+    }
+    _buses.clear();
+
+    for (final b in _fleetBuses) {
+      final busCode = b['bus_code']?.toString() ?? '';
+      final routeName = (b['route_display_name'] ?? b['route_name'])?.toString() ?? 'Route';
+      final depTime = b['departure_time']?.toString() ??
+          (_selectedSession == 'morning' ? '07:15 AM' : '04:15 PM');
+      final rawStops = (b['stops'] as List<dynamic>?) ?? [];
+
+      final entry = _BusEntry(
+        busNumberCtrl: TextEditingController(text: busCode),
+        routeNameCtrl: TextEditingController(text: routeName),
+        departureTimeCtrl: TextEditingController(text: depTime),
+      );
+
+      if (rawStops.isNotEmpty) {
+        for (final s in rawStops) {
+          final sMap = s is Map ? s : <String, dynamic>{};
+          final sName = sMap['stop_name_en']?.toString() ??
+              sMap['stop_name']?.toString() ??
+              'Stop';
+          final sTime = (sMap['estimated_arrival_time'] ?? sMap['arrival_time'])?.toString() ?? depTime;
+          entry.stops.add(_StopEntry(
+            nameCtrl: TextEditingController(text: sName),
+            timeCtrl: TextEditingController(text: sTime),
+          ));
+        }
+      } else {
+        entry.stops.add(_StopEntry(
+          nameCtrl: TextEditingController(text: 'KLNCE Campus'),
+          timeCtrl: TextEditingController(text: depTime),
+        ));
+      }
+      _buses.add(entry);
+    }
+    setState(() {});
+  }
+
+  void _addFleetBusToSchedule(Map<String, dynamic> b, {int? replaceIndex}) {
+    final busCode = b['bus_code']?.toString() ?? '';
+    final routeName = (b['route_display_name'] ?? b['route_name'])?.toString() ?? 'Route';
+    final depTime = b['departure_time']?.toString() ??
+        (_selectedSession == 'morning' ? '07:15 AM' : '04:15 PM');
+    final rawStops = (b['stops'] as List<dynamic>?) ?? [];
+
+    final entry = _BusEntry(
+      busNumberCtrl: TextEditingController(text: busCode),
+      routeNameCtrl: TextEditingController(text: routeName),
+      departureTimeCtrl: TextEditingController(text: depTime),
+    );
+
+    if (rawStops.isNotEmpty) {
+      for (final s in rawStops) {
+        final sMap = s is Map ? s : <String, dynamic>{};
+        final sName = sMap['stop_name_en']?.toString() ??
+            sMap['stop_name']?.toString() ??
+            'Stop';
+        final sTime = (sMap['estimated_arrival_time'] ?? sMap['arrival_time'])?.toString() ?? depTime;
+        entry.stops.add(_StopEntry(
+          nameCtrl: TextEditingController(text: sName),
+          timeCtrl: TextEditingController(text: sTime),
+        ));
+      }
+    } else {
+      entry.stops.add(_StopEntry(
+        nameCtrl: TextEditingController(text: 'KLNCE Campus'),
+        timeCtrl: TextEditingController(text: depTime),
+      ));
+    }
+
     setState(() {
-      final busCount = _buses.length + 1;
+      if (replaceIndex != null && replaceIndex < _buses.length) {
+        final old = _buses[replaceIndex];
+        _buses[replaceIndex] = entry;
+        old.dispose();
+      } else {
+        _buses.add(entry);
+      }
+    });
+  }
+
+  void _addCustomBus({int? replaceIndex}) {
+    setState(() {
       final defaultTime =
           _selectedSession == 'morning' ? '07:15 AM' : '04:15 PM';
+      final busCount = _buses.length + 1;
       final entry = _BusEntry(
-        busNumberCtrl: TextEditingController(text: 'S$busCount'),
-        routeNameCtrl:
-            TextEditingController(text: 'Route ${String.fromCharCode(64 + busCount)}'),
+        busNumberCtrl: TextEditingController(text: 'Bus $busCount'),
+        routeNameCtrl: TextEditingController(text: ''),
         departureTimeCtrl: TextEditingController(text: defaultTime),
       );
       entry.stops.add(_StopEntry(
-        nameCtrl: TextEditingController(text: 'Origin Stop'),
+        nameCtrl: TextEditingController(text: ''),
         timeCtrl: TextEditingController(text: defaultTime),
       ));
-      _buses.add(entry);
+      if (replaceIndex != null && replaceIndex < _buses.length) {
+        final old = _buses[replaceIndex];
+        _buses[replaceIndex] = entry;
+        old.dispose();
+      } else {
+        _buses.add(entry);
+      }
     });
+  }
+
+  void _showAddBusModal({int? replaceIndex}) {
+    if (_fleetBuses.isEmpty) {
+      _loadFleetBuses();
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.7,
+          minChildSize: 0.4,
+          maxChildSize: 0.9,
+          expand: false,
+          builder: (context, scrollController) {
+            return Column(
+              children: [
+                Container(
+                  margin: const EdgeInsets.only(top: 10, bottom: 6),
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        replaceIndex == null ? 'Insert Bus to Daily Schedule' : 'Pick Fleet Bus',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
+                      TextButton.icon(
+                        icon: const Icon(Icons.edit_rounded, size: 16),
+                        label: const Text('Custom Bus'),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _addCustomBus(replaceIndex: replaceIndex);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    'Select a registered bus to auto-fill its bus code, route, and stops:',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                  ),
+                ),
+                Expanded(
+                  child: _fleetBuses.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const CircularProgressIndicator(color: AppColors.emerald),
+                              const SizedBox(height: 12),
+                              const Text('Loading active fleet buses...'),
+                              const SizedBox(height: 12),
+                              ElevatedButton(
+                                onPressed: () {
+                                  Navigator.pop(ctx);
+                                  _addCustomBus(replaceIndex: replaceIndex);
+                                },
+                                child: const Text('Enter Custom Bus'),
+                              ),
+                            ],
+                          ),
+                        )
+                      : ListView.separated(
+                          controller: scrollController,
+                          itemCount: _fleetBuses.length,
+                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          itemBuilder: (context, index) {
+                            final b = _fleetBuses[index];
+                            final busCode = b['bus_code']?.toString() ?? '—';
+                            final routeName = (b['route_display_name'] ?? b['route_name'])?.toString() ?? 'Unknown Route';
+                            final stops = (b['stops'] as List<dynamic>?) ?? [];
+                            final isAlreadyAdded = _buses.any((existing) =>
+                                existing.busNumberCtrl.text.trim().toUpperCase() ==
+                                busCode.trim().toUpperCase());
+
+                            return ListTile(
+                              leading: CircleAvatar(
+                                backgroundColor: isAlreadyAdded
+                                    ? Colors.grey.shade200
+                                    : AppColors.navy.withAlpha(25),
+                                child: Text(
+                                  busCode,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                    color: isAlreadyAdded ? Colors.grey : AppColors.navy,
+                                  ),
+                                ),
+                              ),
+                              title: Text(
+                                'Bus $busCode · $routeName',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                  color: isAlreadyAdded ? Colors.grey : Colors.black87,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '${stops.length} stops · Departs: ${b['departure_time'] ?? 'N/A'}${isAlreadyAdded ? ' (Already added)' : ''}',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              trailing: Icon(
+                                isAlreadyAdded ? Icons.check_circle_outline : Icons.add_circle_outline,
+                                color: isAlreadyAdded ? Colors.grey : AppColors.emerald,
+                              ),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _addFleetBusToSchedule(b, replaceIndex: replaceIndex);
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _addBus() {
+    _showAddBusModal();
   }
 
   void _removeBus(int index) {
@@ -623,10 +903,36 @@ class _DailyScheduleManagementScreenState
                             fontWeight: FontWeight.bold,
                           ),
                     ),
-                    TextButton.icon(
-                      onPressed: _addBus,
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: const Text('Add Bus'),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 8),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _importAllFleetBuses,
+                          icon: const Icon(Icons.sync_rounded, size: 15),
+                          label: const Text('Load Fleet',
+                              style: TextStyle(fontSize: 12)),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppColors.emerald,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 8),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _addBus,
+                          icon: const Icon(Icons.add_rounded, size: 16),
+                          label: const Text('Insert Bus',
+                              style: TextStyle(fontSize: 12)),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -888,6 +1194,36 @@ class _DailyScheduleManagementScreenState
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
+                ),
+                const SizedBox(width: 8),
+                InkWell(
+                  onTap: () => _showAddBusModal(replaceIndex: busIndex),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AppColors.emerald.withAlpha(20),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AppColors.emerald.withAlpha(80)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.directions_bus_rounded,
+                            size: 13, color: AppColors.emerald),
+                        SizedBox(width: 4),
+                        Text(
+                          'Pick Fleet Bus',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.emeraldDark,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
                 const Spacer(),
                 IconButton(
