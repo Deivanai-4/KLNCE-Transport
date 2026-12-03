@@ -4,19 +4,21 @@ Corrects EXIF rotation, bounds resolution to control memory, applies grayscale/C
 and writes to an isolated temporary file while preserving the original image.
 """
 
+from __future__ import annotations
+
 import gc
 import os
 import tempfile
 import uuid
-import cv2
-import numpy as np
-from PIL import Image, ImageOps
 
 MAX_OCR_IMAGE_DIMENSION = 1600
 
 
 def deskew(image: np.ndarray) -> np.ndarray:
     """Detect and correct text tilt/skew in the scanned image."""
+    import cv2
+    import numpy as np
+
     gray = None
     blur = None
     thresh = None
@@ -78,6 +80,10 @@ def preprocess_image(
     """
     if not os.path.exists(image_path):
         raise FileNotFoundError(f"Image not found at {image_path}")
+
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
 
     gray = None
     deskewed = None

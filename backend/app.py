@@ -129,7 +129,7 @@ def create_app(config_class=None):
     def health():
         import logging as _log
         try:
-            get_db().command('ping')
+            get_db().command('ping', maxTimeMS=2000)
             db_status = 'connected'
             http_code = 200
         except Exception as e:

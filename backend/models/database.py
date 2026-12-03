@@ -15,9 +15,15 @@ import os
 from contextlib import contextmanager
 
 from dotenv import load_dotenv
-from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument
+from pymongo import (
+    ASCENDING,
+    DESCENDING,
+    IndexModel,
+    MongoClient,
+    ReturnDocument,
+)
 from pymongo.collection import Collection
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 load_dotenv()
 
@@ -116,13 +122,27 @@ def get_mongo_client() -> MongoClient:
 
 def seed_counters_if_needed(db) -> None:
     """
-    Seed the 'counters' collection from max(_id) of each data collection.
-    Uses $setOnInsert — an existing counter is NEVER reset or decremented.
-    Safe to call on every startup.
+    Seed missing entries in the 'counters' collection from max(_id) of each
+    data collection.
+    Queries existing counter documents in a single round-trip and only scans/upserts
+    collections whose counters do not yet exist. Uses $setOnInsert — an existing
+    counter is NEVER reset or decremented. Safe to call on every startup.
     """
-    for coll_name in _SEQUENCE_COLLECTIONS:
-        coll = db[coll_name]
-        highest_doc = coll.find_one(sort=[("_id", DESCENDING)])
+    existing_ids = {
+        doc["_id"]
+        for doc in db["counters"].find(
+            {"_id": {"$in": _SEQUENCE_COLLECTIONS}},
+            {"_id": 1},
+        )
+    }
+    missing_collections = [
+        coll_name for coll_name in _SEQUENCE_COLLECTIONS if coll_name not in existing_ids
+    ]
+    if not missing_collections:
+        return
+
+    for coll_name in missing_collections:
+        highest_doc = db[coll_name].find_one(sort=[("_id", DESCENDING)])
         max_id = 0
         if highest_doc:
             raw = highest_doc.get("_id")
@@ -133,11 +153,15 @@ def seed_counters_if_needed(db) -> None:
 
         # $setOnInsert only fires when the document is first created (upsert).
         # If the counter document already exists, the update does nothing.
-        db["counters"].update_one(
-            {"_id": coll_name},
-            {"$setOnInsert": {"seq": max_id}},
-            upsert=True,
-        )
+        try:
+            db["counters"].update_one(
+                {"_id": coll_name},
+                {"$setOnInsert": {"seq": max_id}},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            # Another thread/worker inserted this counter concurrently; preserve it.
+            pass
         logger.debug("Counter seeded for '%s': floor=%d", coll_name, max_id)
 
 
@@ -160,11 +184,15 @@ def get_next_sequence(collection_name: str) -> int:
                 max_id = int(raw)
             except (TypeError, ValueError):
                 max_id = 0
-        db["counters"].update_one(
-            {"_id": collection_name},
-            {"$setOnInsert": {"seq": max_id}},
-            upsert=True,
-        )
+        try:
+            db["counters"].update_one(
+                {"_id": collection_name},
+                {"$setOnInsert": {"seq": max_id}},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            # Another thread/worker inserted the missing counter simultaneously.
+            pass
 
     result = db["counters"].find_one_and_update(
         {"_id": collection_name},
@@ -191,94 +219,146 @@ def get_next_sequence(collection_name: str) -> int:
 # Index Creation (idempotent — safe to run on every startup)
 # ---------------------------------------------------------------------------
 
-def _create_indexes(db) -> None:
-    """Create performance indexes on MongoDB collections. Idempotent."""
-    try:
-        db["users"].create_index("email", unique=True, name="users_email_unique")
-        db["users"].create_index("role", name="users_role")
-        db["users"].create_index("is_active", name="users_is_active")
-
-        db["bus_routes"].create_index("schedule_id", name="bus_routes_schedule_id")
-        db["bus_routes"].create_index("bus_code", name="bus_routes_bus_code")
-
-        db["route_stops"].create_index("bus_route_id", name="route_stops_bus_route_id")
-        db["route_stops"].create_index(
+_COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
+    "users": [
+        IndexModel([("email", ASCENDING)], unique=True, name="users_email_unique"),
+        IndexModel([("role", ASCENDING)], name="users_role"),
+        IndexModel([("is_active", ASCENDING)], name="users_is_active"),
+    ],
+    "bus_routes": [
+        IndexModel([("schedule_id", ASCENDING)], name="bus_routes_schedule_id"),
+        IndexModel([("bus_code", ASCENDING)], name="bus_routes_bus_code"),
+    ],
+    "route_stops": [
+        IndexModel([("bus_route_id", ASCENDING)], name="route_stops_bus_route_id"),
+        IndexModel(
             [("bus_route_id", ASCENDING), ("stop_order", ASCENDING)],
-            name="route_stops_route_order"
-        )
-        db["route_stops"].create_index("stop_name_en", name="route_stops_name_en")
-        db["route_stops"].create_index("stop_name_ta", name="route_stops_name_ta")
-
-        db["gps_locations"].create_index("bus_code", name="gps_bus_code")
-        db["gps_locations"].create_index("is_active_trip", name="gps_is_active")
-        db["gps_locations"].create_index(
+            name="route_stops_route_order",
+        ),
+        IndexModel([("stop_name_en", ASCENDING)], name="route_stops_name_en"),
+        IndexModel([("stop_name_ta", ASCENDING)], name="route_stops_name_ta"),
+    ],
+    "gps_locations": [
+        IndexModel([("bus_code", ASCENDING)], name="gps_bus_code"),
+        IndexModel([("is_active_trip", ASCENDING)], name="gps_is_active"),
+        IndexModel(
             [("bus_code", ASCENDING), ("recorded_at", DESCENDING)],
-            name="gps_bus_time"
-        )
-        # Compound index covering live-bus query (bus_code + is_active_trip + recorded_at)
-        db["gps_locations"].create_index(
-            [("bus_code", ASCENDING), ("is_active_trip", ASCENDING), ("recorded_at", DESCENDING)],
-            name="gps_bus_active_time"
-        )
-
-        db["schedule_documents"].create_index("status", name="sched_status")
-        db["schedule_documents"].create_index("trip_direction", name="sched_direction")
-        db["schedule_documents"].create_index("effective_date", name="sched_eff_date")
-
-        db["notifications"].create_index(
-            [("sent_at", DESCENDING)], name="notif_sent_at"
-        )
-        db["master_stops"].create_index("standard_name_en", name="ms_name_en")
-
-        # Daily Bus Schedules indexes
-        db["daily_schedules"].create_index(
+            name="gps_bus_time",
+        ),
+        IndexModel(
+            [
+                ("bus_code", ASCENDING),
+                ("is_active_trip", ASCENDING),
+                ("recorded_at", DESCENDING),
+            ],
+            name="gps_bus_active_time",
+        ),
+    ],
+    "schedule_documents": [
+        IndexModel([("status", ASCENDING)], name="sched_status"),
+        IndexModel([("trip_direction", ASCENDING)], name="sched_direction"),
+        IndexModel([("effective_date", ASCENDING)], name="sched_eff_date"),
+    ],
+    "notifications": [
+        IndexModel([("sent_at", DESCENDING)], name="notif_sent_at"),
+    ],
+    "master_stops": [
+        IndexModel([("standard_name_en", ASCENDING)], name="ms_name_en"),
+    ],
+    "daily_schedules": [
+        IndexModel(
             [("date", ASCENDING), ("session", ASCENDING)],
-            name="daily_sched_date_session"
-        )
-        db["daily_schedules"].create_index("status", name="daily_sched_status")
-
-        # Student & Route Allocation indexes
-        db["students"].create_index("register_number", unique=True, name="students_reg_no_unique")
-        db["students"].create_index("route_name", name="students_route_name")
-        db["students"].create_index("bus_number", name="students_bus_number")
-        db["students"].create_index("department", name="students_department")
-        db["students"].create_index("year", name="students_year")
-        db["students"].create_index("is_transport_active", name="students_transport_active")
-        db["students"].create_index("student_mobile", name="students_mobile")
-
-        # SMS Campaigns indexes
-        db["sms_campaigns"].create_index([("created_at", DESCENDING)], name="sms_campaigns_created_at")
-        db["sms_campaigns"].create_index("status", name="sms_campaigns_status")
-        db["sms_campaigns"].create_index("target_type", name="sms_campaigns_target_type")
-        db["sms_campaigns"].create_index("route_name", name="sms_campaigns_route_name")
-        db["sms_campaigns"].create_index("bus_number", name="sms_campaigns_bus_number")
-
-        # Announcements indexes (Stage 9)
-        db["announcements"].create_index(
+            name="daily_sched_date_session",
+        ),
+        IndexModel([("status", ASCENDING)], name="daily_sched_status"),
+    ],
+    "students": [
+        IndexModel(
+            [("register_number", ASCENDING)],
+            unique=True,
+            name="students_reg_no_unique",
+        ),
+        IndexModel([("route_name", ASCENDING)], name="students_route_name"),
+        IndexModel([("bus_number", ASCENDING)], name="students_bus_number"),
+        IndexModel([("department", ASCENDING)], name="students_department"),
+        IndexModel([("year", ASCENDING)], name="students_year"),
+        IndexModel(
+            [("is_transport_active", ASCENDING)],
+            name="students_transport_active",
+        ),
+        IndexModel([("student_mobile", ASCENDING)], name="students_mobile"),
+    ],
+    "sms_campaigns": [
+        IndexModel(
+            [("created_at", DESCENDING)], name="sms_campaigns_created_at"
+        ),
+        IndexModel([("status", ASCENDING)], name="sms_campaigns_status"),
+        IndexModel(
+            [("target_type", ASCENDING)], name="sms_campaigns_target_type"
+        ),
+        IndexModel([("route_name", ASCENDING)], name="sms_campaigns_route_name"),
+        IndexModel([("bus_number", ASCENDING)], name="sms_campaigns_bus_number"),
+    ],
+    "announcements": [
+        IndexModel(
             [("created_at", DESCENDING)], name="announcements_created_at"
-        )
-        db["announcements"].create_index("status", name="announcements_status")
-        db["announcements"].create_index("category", name="announcements_category")
-        db["announcements"].create_index("priority", name="announcements_priority")
-        db["announcements"].create_index("target_type", name="announcements_target_type")
-        db["announcements"].create_index("target_route", name="announcements_target_route")
-        db["announcements"].create_index("target_bus", name="announcements_target_bus")
-        db["announcements"].create_index(
-            [("status", ASCENDING), ("priority", DESCENDING), ("created_at", DESCENDING)],
-            name="announcements_student_feed"
-        )
-        # Text indexes for bilingual stop search (English-only terms benefit from text index)
+        ),
+        IndexModel([("status", ASCENDING)], name="announcements_status"),
+        IndexModel([("category", ASCENDING)], name="announcements_category"),
+        IndexModel([("priority", ASCENDING)], name="announcements_priority"),
+        IndexModel(
+            [("target_type", ASCENDING)], name="announcements_target_type"
+        ),
+        IndexModel(
+            [("target_route", ASCENDING)], name="announcements_target_route"
+        ),
+        IndexModel([("target_bus", ASCENDING)], name="announcements_target_bus"),
+        IndexModel(
+            [
+                ("status", ASCENDING),
+                ("priority", DESCENDING),
+                ("created_at", DESCENDING),
+            ],
+            name="announcements_student_feed",
+        ),
+    ],
+}
+
+
+def _create_indexes(db) -> None:
+    """Create performance and integrity indexes in one batch per collection. Idempotent."""
+    try:
+        for coll_name, models in _COLLECTION_INDEXES.items():
+            db[coll_name].create_indexes(models)
+
+        # Text indexes for bilingual stop search (kept in separate non-fatal blocks)
         try:
-            db["route_stops"].create_index(
-                [("stop_name_en", "text"), ("stop_name_ta", "text")],
-                name="route_stops_text_search"
-            )
-            db["master_stops"].create_index(
-                [("standard_name_en", "text"), ("standard_name_ta", "text"), ("aliases", "text")],
-                name="master_stops_text_search"
+            db["route_stops"].create_indexes(
+                [
+                    IndexModel(
+                        [("stop_name_en", "text"), ("stop_name_ta", "text")],
+                        name="route_stops_text_search",
+                    )
+                ]
             )
         except PyMongoError as text_exc:
-            logger.warning("Text index creation skipped (non-fatal): %s", text_exc)
+            logger.warning("route_stops text index skipped (non-fatal): %s", text_exc)
+
+        try:
+            db["master_stops"].create_indexes(
+                [
+                    IndexModel(
+                        [
+                            ("standard_name_en", "text"),
+                            ("standard_name_ta", "text"),
+                            ("aliases", "text"),
+                        ],
+                        name="master_stops_text_search",
+                    )
+                ]
+            )
+        except PyMongoError as text_exc:
+            logger.warning("master_stops text index skipped (non-fatal): %s", text_exc)
 
         logger.info("MongoDB indexes created/verified.")
     except PyMongoError as exc:
