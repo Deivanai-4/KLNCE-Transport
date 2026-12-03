@@ -35,9 +35,13 @@ class _DailyScheduleManagementScreenState
   // Editable bus items
   final List<_BusEntry> _buses = [];
 
-  // Route & Stop suggestions & active fleet
+  // Route & Stop suggestions & fleet source metadata
   List<String> _knownStopNames = [];
   List<Map<String, dynamic>> _fleetBuses = [];
+  bool _isFallbackFleet = false;
+  String? _fleetEffectiveDate;
+  String? _fleetScheduleStatus;
+  String? _fleetTripDirection;
 
   @override
   void initState() {
@@ -83,16 +87,121 @@ class _DailyScheduleManagementScreenState
     }
   }
 
+  static String? _cleanMetaString(dynamic value) {
+    if (value == null) return null;
+    final s = value.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
   Future<void> _loadFleetBuses() async {
     try {
       final res = await ApiService.get('/buses');
       final list = (res['buses'] as List<dynamic>?) ?? [];
+      final schedObj = res['schedule'] is Map
+          ? Map<String, dynamic>.from(res['schedule'] as Map)
+          : null;
+      final isFallback =
+          res['is_fallback'] == true || (schedObj?['is_fallback'] == true);
+      final effectiveDate = _cleanMetaString(
+        res['effective_date'] ?? schedObj?['effective_date'],
+      );
+      final scheduleStatus = _cleanMetaString(
+        res['schedule_status'] ?? schedObj?['status'],
+      );
+      final tripDirection = _cleanMetaString(
+        res['trip_direction'] ?? schedObj?['trip_direction'],
+      );
       if (mounted) {
         setState(() {
-          _fleetBuses = list.cast<Map<String, dynamic>>();
+          _fleetBuses = list
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+          _isFallbackFleet = isFallback;
+          _fleetEffectiveDate = effectiveDate;
+          _fleetScheduleStatus = scheduleStatus;
+          _fleetTripDirection = tripDirection;
         });
       }
     } catch (_) {}
+  }
+
+  String _formatFleetScheduleDetails() {
+    final parts = <String>[
+      if (_fleetScheduleStatus != null) _fleetScheduleStatus!.toUpperCase(),
+      if (_fleetEffectiveDate != null) 'Effective $_fleetEffectiveDate',
+      if (_fleetTripDirection != null) _fleetTripDirection!.toUpperCase(),
+    ];
+    return parts.join(' · ');
+  }
+
+  Widget _buildFleetSourceNotice() {
+    final details = _formatFleetScheduleDetails();
+    if (!_isFallbackFleet && details.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final bgColor = _isFallbackFleet
+        ? const Color(0xFFFEF3C7)
+        : const Color(0xFFECFDF5);
+    final borderColor = _isFallbackFleet
+        ? const Color(0xFFF59E0B)
+        : const Color(0xFFA7F3D0);
+    final textColor = _isFallbackFleet
+        ? const Color(0xFF92400E)
+        : AppColors.emeraldDark;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            _isFallbackFleet
+                ? Icons.warning_amber_rounded
+                : Icons.verified_outlined,
+            size: 18,
+            color: textColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _isFallbackFleet
+                      ? 'Fallback published schedule — active time slot has no routes.'
+                      : 'Active fleet schedule ($details)',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: textColor,
+                  ),
+                ),
+                if (_isFallbackFleet && details.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    'Source: $details',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: textColor,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   String get _dateStr => DateFormat('yyyy-MM-dd').format(_selectedDate);
@@ -187,9 +296,24 @@ class _DailyScheduleManagementScreenState
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Pre-fill Fleet Buses?'),
-        content: Text(
-          'This will populate ${_fleetBuses.length} active fleet buses with their official routes and stops into this daily schedule.',
+        title: Text(
+          _isFallbackFleet
+              ? 'Pre-fill Fallback Schedule Buses?'
+              : 'Pre-fill Fleet Buses?',
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildFleetSourceNotice(),
+            if (_isFallbackFleet || _formatFleetScheduleDetails().isNotEmpty)
+              const SizedBox(height: 12),
+            Text(
+              _isFallbackFleet
+                  ? 'This will populate ${_fleetBuses.length} buses from that published schedule with their stored routes and stops into this daily schedule.'
+                  : 'This will populate ${_fleetBuses.length} active fleet buses with their official routes and stops into this daily schedule.',
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -349,9 +473,15 @@ class _DailyScheduleManagementScreenState
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        replaceIndex == null ? 'Insert Bus to Daily Schedule' : 'Pick Fleet Bus',
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                      Expanded(
+                        child: Text(
+                          replaceIndex == null
+                              ? 'Insert Bus to Daily Schedule'
+                              : 'Pick Fleet Bus',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 16),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       TextButton.icon(
                         icon: const Icon(Icons.edit_rounded, size: 16),
@@ -365,10 +495,18 @@ class _DailyScheduleManagementScreenState
                   ),
                 ),
                 const Divider(height: 1),
+                if (_isFallbackFleet ||
+                    _formatFleetScheduleDetails().isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                    child: _buildFleetSourceNotice(),
+                  ),
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: Text(
-                    'Select a registered bus to auto-fill its bus code, route, and stops:',
+                    _isFallbackFleet
+                        ? 'Select a bus from this fallback schedule to auto-fill its bus code, route, and stops:'
+                        : 'Select a registered bus to auto-fill its bus code, route, and stops:',
                     style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
                   ),
                 ),
@@ -380,7 +518,7 @@ class _DailyScheduleManagementScreenState
                             children: [
                               const CircularProgressIndicator(color: AppColors.emerald),
                               const SizedBox(height: 12),
-                              const Text('Loading active fleet buses...'),
+                              const Text('Loading schedule buses...'),
                               const SizedBox(height: 12),
                               ElevatedButton(
                                 onPressed: () {

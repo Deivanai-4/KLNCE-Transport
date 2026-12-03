@@ -110,6 +110,52 @@ class _AnnouncementComposerScreenState
     } catch (_) {}
   }
 
+  Widget _buildFallbackRoutesNotice(BusService busSvc) {
+    if (!busSvc.isFallbackRoutes) return const SizedBox.shrink();
+    final details = <String>[
+      if (busSvc.routesEffectiveDate != null)
+        'Effective ${busSvc.routesEffectiveDate}',
+      if (busSvc.routesTripDirection != null)
+        busSvc.routesTripDirection!.toUpperCase(),
+    ].join(' · ');
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFEF3C7),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: const Color(0xFFF59E0B)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(
+              Icons.warning_amber_rounded,
+              size: 16,
+              color: Color(0xFF92400E),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                details.isNotEmpty
+                    ? 'Fallback published schedule ($details) — active time slot has no routes.'
+                    : 'Fallback published schedule — active time slot has no routes.',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF92400E),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _titleController.dispose();
@@ -573,6 +619,7 @@ class _AnnouncementComposerScreenState
                               _recalculateRecipients();
                             },
                           ),
+                          _buildFallbackRoutesNotice(busSvc),
                         ] else if (_selectedTargetType == 'bus') ...[
                           DropdownButtonFormField<String>(
                             value: availableBuses.contains(_selectedBus)
@@ -594,6 +641,7 @@ class _AnnouncementComposerScreenState
                               _recalculateRecipients();
                             },
                           ),
+                          _buildFallbackRoutesNotice(busSvc),
                         ] else if (_selectedTargetType == 'selected') ...[
                           OutlinedButton.icon(
                             onPressed: _pickIndividualStudents,

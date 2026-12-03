@@ -6,19 +6,35 @@ class BusService extends ChangeNotifier {
   List<BusRoute> _searchResults = [];
   List<BusRoute> _routes = [];
   List<Map<String, dynamic>> _allStops = [];
+  bool _isFallbackRoutes = false;
+  String? _routesEffectiveDate;
+  String? _routesScheduleStatus;
+  String? _routesTripDirection;
   bool _isLoading = false;
   String? _errorMessage;
   String _lastQuery = '';
   int _searchRevision = 0;
   String? _activeTrip;
   String? get activeTrip => _activeTrip;
+  bool _hasActiveTripMetadata = false;
+  bool get hasActiveTripMetadata => _hasActiveTripMetadata;
 
   List<BusRoute> get searchResults => _searchResults;
   List<BusRoute> get routes => _routes;
   List<Map<String, dynamic>> get allStops => _allStops;
+  bool get isFallbackRoutes => _isFallbackRoutes;
+  String? get routesEffectiveDate => _routesEffectiveDate;
+  String? get routesScheduleStatus => _routesScheduleStatus;
+  String? get routesTripDirection => _routesTripDirection;
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
   String get lastQuery => _lastQuery;
+
+  static String? _cleanMetaString(dynamic value) {
+    if (value == null) return null;
+    final s = value.toString().trim();
+    return s.isEmpty ? null : s;
+  }
 
   Future<void> fetchAllRoutes() async {
     try {
@@ -26,8 +42,22 @@ class BusService extends ChangeNotifier {
       final raw = res['buses'] as List<dynamic>? ??
           res['routes'] as List<dynamic>? ??
           [];
+      final schedObj = res['schedule'] is Map
+          ? Map<String, dynamic>.from(res['schedule'] as Map)
+          : null;
       _routes =
           raw.map((b) => BusRoute.fromJson(b as Map<String, dynamic>)).toList();
+      _isFallbackRoutes =
+          res['is_fallback'] == true || (schedObj?['is_fallback'] == true);
+      _routesEffectiveDate = _cleanMetaString(
+        res['effective_date'] ?? schedObj?['effective_date'],
+      );
+      _routesScheduleStatus = _cleanMetaString(
+        res['schedule_status'] ?? schedObj?['status'],
+      );
+      _routesTripDirection = _cleanMetaString(
+        res['trip_direction'] ?? schedObj?['trip_direction'],
+      );
       notifyListeners();
     } catch (_) {}
   }
@@ -57,6 +87,7 @@ class BusService extends ChangeNotifier {
         '/buses/search?stop=$encodedStop$tripParam',
       );
       if (requestRevision != _searchRevision) return;
+      _hasActiveTripMetadata = res.containsKey('active_trip');
       _activeTrip = res['active_trip'] as String?;
       final raw = res['buses'] as List<dynamic>? ?? [];
       _searchResults =
@@ -93,6 +124,7 @@ class BusService extends ChangeNotifier {
     _searchResults = [];
     _lastQuery = '';
     _errorMessage = null;
+    _hasActiveTripMetadata = false;
     _isLoading = false;
     notifyListeners();
   }
