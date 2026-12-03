@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show PathMetric;
 
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import 'admin/admin_home.dart';
 import 'login_screen.dart';
@@ -19,6 +21,9 @@ class SplashScreen extends StatefulWidget {
 
 class _SplashScreenState extends State<SplashScreen>
     with TickerProviderStateMixin {
+  bool _hasNavigated = false;
+  Timer? _delayTimer;
+
   // Bus route animation: smooth continuous forward drive along the curved road
   late final AnimationController _routeController = AnimationController(
     vsync: this,
@@ -50,26 +55,75 @@ class _SplashScreenState extends State<SplashScreen>
   }
 
   Future<void> _init() async {
-    final minimumDisplayTime = Future<void>.delayed(
-      const Duration(milliseconds: 3200),
-    );
-    final auth = Provider.of<AuthService>(context, listen: false);
-    final loggedIn = await auth.tryAutoLogin();
-    await minimumDisplayTime;
+    const minDisplayDuration = Duration(milliseconds: 3200);
+    const maxValidationDuration = Duration(milliseconds: 5000);
+    final stopwatch = Stopwatch()..start();
+
+    bool loggedIn = false;
+
+    try {
+      final auth = Provider.of<AuthService>(context, listen: false);
+
+      // Fast check: If no token exists, do not wait on network
+      if (ApiService.savedToken != null && ApiService.savedToken!.isNotEmpty) {
+        try {
+          loggedIn = await auth
+              .tryAutoLogin(timeout: const Duration(milliseconds: 4500))
+              .timeout(
+                maxValidationDuration,
+                onTimeout: () {
+                  debugPrint('[SplashScreen] Auto-login reached 5s deadline. Proceeding to Login.');
+                  return false;
+                },
+              );
+        } catch (e) {
+          debugPrint('[SplashScreen] Auto-login error: $e');
+          loggedIn = false;
+        }
+      }
+    } catch (e) {
+      debugPrint('[SplashScreen] Unexpected error during _init: $e');
+      loggedIn = false;
+    } finally {
+      // Ensure the minimum splash animation duration (3200ms) is respected
+      final elapsed = stopwatch.elapsed;
+      if (elapsed < minDisplayDuration && mounted && !_hasNavigated) {
+        final remaining = minDisplayDuration - elapsed;
+        final delayCompleter = Completer<void>();
+        _delayTimer = Timer(remaining, () {
+          if (!delayCompleter.isCompleted) delayCompleter.complete();
+        });
+        await delayCompleter.future;
+      }
+      stopwatch.stop();
+
+      _navigateToNextScreen(loggedIn);
+    }
+  }
+
+  void _navigateToNextScreen(bool loggedIn) {
+    if (!mounted || _hasNavigated) return;
+    _hasNavigated = true;
+
+    try {
+      // Restore standard edge-to-edge system overlays before navigating
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      SystemChrome.setSystemUIOverlayStyle(
+        const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.dark,
+          systemNavigationBarColor: Colors.white,
+          systemNavigationBarIconBrightness: Brightness.dark,
+        ),
+      );
+    } catch (e) {
+      debugPrint('[SplashScreen] SystemUI restore error: $e');
+    }
+
     if (!mounted) return;
 
-    // Restore standard edge-to-edge system overlays before navigating
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setSystemUIOverlayStyle(
-      const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.dark,
-        systemNavigationBarColor: Colors.white,
-        systemNavigationBarIconBrightness: Brightness.dark,
-      ),
-    );
-
-    final Widget dest = loggedIn
+    final auth = Provider.of<AuthService>(context, listen: false);
+    final Widget dest = (loggedIn && auth.isLoggedIn)
         ? (auth.isAdmin ? const AdminHomeScreen() : const StudentHomeScreen())
         : const LoginScreen();
 
@@ -86,6 +140,8 @@ class _SplashScreenState extends State<SplashScreen>
 
   @override
   void dispose() {
+    _hasNavigated = true;
+    _delayTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _routeAnimation.dispose();
     _pulseAnimation.dispose();

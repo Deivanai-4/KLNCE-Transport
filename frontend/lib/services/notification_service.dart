@@ -276,12 +276,14 @@ class NotificationService {
   /// Registers device FCM token on the backend server
   static Future<void> registerDeviceToken({String? token}) async {
     // Only register if the user is logged in (has a JWT token)
-    if (ApiService.savedToken == null) return;
+    final savedToken = ApiService.savedToken;
+    if (savedToken == null || savedToken.isEmpty) return;
 
     try {
       final deviceToken = token ?? await getDeviceToken();
       if (deviceToken == null || deviceToken.isEmpty) return;
-      await ApiService.put('/auth/fcm-token', {'fcm_token': deviceToken});
+      await ApiService.put('/auth/fcm-token', {'fcm_token': deviceToken})
+          .timeout(const Duration(seconds: 4));
       debugPrint('[FCM] Successfully registered device token on transport backend.');
     } catch (error) {
       debugPrint('[FCM] Unable to register FCM device token with backend: $error');
@@ -290,10 +292,12 @@ class NotificationService {
 
   /// Clears device token on backend when user logs out
   static Future<void> clearDeviceToken() async {
-    if (ApiService.savedToken == null) return;
+    final savedToken = ApiService.savedToken;
+    if (savedToken == null || savedToken.isEmpty) return;
 
     try {
-      await ApiService.put('/auth/fcm-token', {'fcm_token': ''});
+      await ApiService.put('/auth/fcm-token', {'fcm_token': ''})
+          .timeout(const Duration(seconds: 3));
       debugPrint('[FCM] Cleared FCM device token from transport backend.');
     } catch (error) {
       debugPrint('[FCM] Unable to clear FCM device token from backend: $error');

@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
 import '../../main.dart';
 import '../../services/schedule_service.dart';
+import 'mlkit_ocr_test_screen.dart';
 import 'ocr_review_screen.dart';
 
 class UploadScheduleScreen extends StatefulWidget {
@@ -19,9 +21,17 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
   String _tripDirection = 'incoming';
   String _college = 'both';
   DateTime _effectiveDate = DateTime.now();
-  PlatformFile? _selectedFile;
+  final ImagePicker _imagePicker = ImagePicker();
+  String? _selectedFileName;
+  String? _selectedFilePath;
+  String? _selectedExtension;
+  int _selectedFileSize = 0;
   List<int>? _fileBytes;
   bool _isProcessing = false;
+
+  /// Non-null when a recoverable error has occurred (e.g. server cold-start).
+  /// Set to null on the next successful attempt.
+  String? _inlineError;
 
   @override
   void dispose() {
@@ -29,7 +39,108 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
     super.dispose();
   }
 
+  /// Returns a short, human-readable message from any exception type.
+  static String _friendlyError(Object e) {
+    final raw = e.toString();
+    // Strip dart exception prefixes
+    final cleaned = raw
+        .replaceAll('ApiException (503): ', '')
+        .replaceAll('ApiException (408): ', '')
+        .replaceAll('ApiException (', '')
+        .replaceAll('Exception: ', '');
+    // If the message still contains HTML, replace it entirely
+    if (cleaned.contains('<!DOCTYPE') || cleaned.contains('<html')) {
+      return 'Server returned an unexpected response. Please wait a moment and tap Retry.';
+    }
+    // Truncate very long messages
+    if (cleaned.length > 160) return '${cleaned.substring(0, 157)}…';
+    return cleaned;
+  }
+
   Future<void> _pickFile() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text(
+                  'Select Timetable Source',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                ),
+                dense: true,
+              ),
+              ListTile(
+                leading: const Icon(Icons.camera_alt_outlined,
+                    color: AppColors.emerald),
+                title: const Text('Take Photo (Camera)'),
+                subtitle: const Text('Capture printed bus timetable'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromImagePicker(ImageSource.camera);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.photo_library_outlined,
+                    color: AppColors.navy),
+                title: const Text('Choose Image from Gallery'),
+                subtitle: const Text('Select JPG or PNG from photos'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromImagePicker(ImageSource.gallery);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined,
+                    color: AppColors.amber),
+                title: const Text('Browse PDF or Image File'),
+                subtitle: const Text('Select JPG, PNG or PDF document'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromFilePicker();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickFromImagePicker(ImageSource source) async {
+    try {
+      final XFile? picked = await _imagePicker.pickImage(
+        source: source,
+        imageQuality: 100,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      final name = picked.name;
+      final ext = name.contains('.') ? name.split('.').last.toLowerCase() : 'jpg';
+      if (!mounted) return;
+      setState(() {
+        _selectedFileName = name;
+        _selectedFilePath = kIsWeb ? '' : picked.path;
+        _selectedExtension = ext;
+        _selectedFileSize = bytes.length;
+        _fileBytes = bytes;
+        _inlineError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _inlineError = _friendlyError(e);
+      });
+    }
+  }
+
+  Future<void> _pickFromFilePicker() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['jpg', 'jpeg', 'png', 'pdf'],
@@ -44,15 +155,20 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
           bytes = await f.readStream!.expand((chunk) => chunk).toList();
         } catch (_) {}
       }
+      if (!mounted) return;
       setState(() {
-        _selectedFile = f;
+        _selectedFileName = f.name;
+        _selectedFilePath = kIsWeb ? '' : (f.path ?? '');
+        _selectedExtension = f.extension?.toLowerCase();
+        _selectedFileSize = bytes?.length ?? f.size;
         _fileBytes = bytes;
+        _inlineError = null;
       });
     }
   }
 
   Future<void> _startOcr() async {
-    if (_selectedFile == null) {
+    if (_selectedFileName == null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: const Text('Please select an image or PDF timetable file.'),
         backgroundColor: AppColors.amber,
@@ -63,14 +179,17 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
       return;
     }
 
-    setState(() => _isProcessing = true);
+    setState(() {
+      _isProcessing = true;
+      _inlineError = null; // clear previous error on retry
+    });
     final svc = Provider.of<ScheduleService>(context, listen: false);
     final dateStr =
         '${_effectiveDate.year}-${_effectiveDate.month.toString().padLeft(2, '0')}-${_effectiveDate.day.toString().padLeft(2, '0')}';
 
     try {
-      final bytes = _fileBytes ?? _selectedFile!.bytes;
-      final filePath = kIsWeb ? '' : (_selectedFile?.path ?? '');
+      final bytes = _fileBytes;
+      final filePath = kIsWeb ? '' : (_selectedFilePath ?? '');
       final draft = await svc.uploadAndExtractSchedule(
         title: _titleCtrl.text.trim(),
         tripDirection: _tripDirection,
@@ -78,7 +197,7 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
         effectiveDate: dateStr,
         filePath: filePath,
         fileBytes: bytes,
-        fileName: _selectedFile!.name,
+        fileName: _selectedFileName!,
       );
 
       if (!mounted) return;
@@ -88,24 +207,16 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
             MaterialPageRoute(
                 builder: (_) => OcrReviewScreen(schedule: draft)));
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(svc.errorMessage ?? 'Upload failed. Try again.'),
-          backgroundColor: Colors.red.shade700,
-          behavior: SnackBarBehavior.floating,
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          margin: const EdgeInsets.all(16),
-        ));
+        setState(() {
+          _inlineError =
+              svc.errorMessage ?? 'Upload failed. Please try again.';
+        });
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Error: ${e.toString()}'),
-        backgroundColor: Colors.red.shade700,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        margin: const EdgeInsets.all(16),
-      ));
+      setState(() {
+        _inlineError = _friendlyError(e);
+      });
     } finally {
       if (mounted) {
         setState(() => _isProcessing = false);
@@ -115,7 +226,8 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isPdf = _selectedFile?.extension?.toLowerCase() == 'pdf';
+    final hasFile = _selectedFileName != null;
+    final isPdf = _selectedExtension == 'pdf';
 
     return Scaffold(
       backgroundColor: AppColors.navy,
@@ -159,6 +271,19 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                         style: TextStyle(color: Colors.white54, fontSize: 11),
                       ),
                     ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Test ML Kit OCR (Isolated)',
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const MlKitOcrTestScreen(),
+                    ),
+                  ),
+                  icon: const Icon(
+                    Icons.biotech_outlined,
+                    color: Colors.white70,
                   ),
                 ),
               ],
@@ -238,12 +363,12 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                           duration: const Duration(milliseconds: 200),
                           height: 160,
                           decoration: BoxDecoration(
-                            color: _selectedFile != null
+                            color: hasFile
                                 ? AppColors.emerald.withOpacity(0.06)
                                 : Colors.white,
                             borderRadius: BorderRadius.circular(16),
                             border: Border.all(
-                              color: _selectedFile != null
+                              color: hasFile
                                   ? AppColors.emerald
                                   : const Color(0xFFCBD5E1),
                               width: 2,
@@ -257,32 +382,32 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                                 width: 54,
                                 height: 54,
                                 decoration: BoxDecoration(
-                                  color: _selectedFile != null
+                                  color: hasFile
                                       ? AppColors.emerald.withOpacity(0.15)
                                       : const Color(0xFFF1F5F9),
                                   shape: BoxShape.circle,
                                 ),
                                 child: Icon(
-                                  _selectedFile != null
+                                  hasFile
                                       ? (isPdf
                                           ? Icons.picture_as_pdf_rounded
                                           : Icons.image_rounded)
                                       : Icons.cloud_upload_outlined,
                                   size: 28,
-                                  color: _selectedFile != null
+                                  color: hasFile
                                       ? AppColors.emerald
                                       : AppColors.textSecondary,
                                 ),
                               ),
                               const SizedBox(height: 12),
                               Text(
-                                _selectedFile != null
-                                    ? _selectedFile!.name
-                                    : 'Tap to select Timetable Image or PDF',
+                                hasFile
+                                    ? _selectedFileName!
+                                    : 'Tap to capture or select Timetable',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w700,
                                   fontSize: 14,
-                                  color: _selectedFile != null
+                                  color: hasFile
                                       ? AppColors.emeraldDark
                                       : AppColors.textPrimary,
                                 ),
@@ -290,9 +415,9 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                _selectedFile != null
-                                    ? '${(_selectedFile!.size / 1024).toStringAsFixed(1)} KB • Tap to change file'
-                                    : 'Supports: JPG, PNG, PDF up to 10 MB',
+                                hasFile
+                                    ? '${(_selectedFileSize / 1024).toStringAsFixed(1)} KB • Tap to change file'
+                                    : 'Camera, Gallery (JPG/PNG), or PDF up to 10 MB',
                                 style: const TextStyle(
                                     fontSize: 12,
                                     color: AppColors.textSecondary),
@@ -419,6 +544,65 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
 
                       const SizedBox(height: 24),
 
+                      // Inline error banner (server unreachable / cold-start / etc.)
+                      if (_inlineError != null) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 12),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(14),
+                            border:
+                                Border.all(color: Colors.red.shade200),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.error_outline_rounded,
+                                  color: Colors.red.shade600, size: 20),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _inlineError!,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: Colors.red.shade800,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    GestureDetector(
+                                      onTap: _isProcessing ? null : _startOcr,
+                                      child: Text(
+                                        'Tap here to Retry',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.red.shade700,
+                                          decoration:
+                                              TextDecoration.underline,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () =>
+                                    setState(() => _inlineError = null),
+                                child: Icon(Icons.close_rounded,
+                                    size: 18, color: Colors.red.shade400),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                      ],
+
                       // Submit Button
                       SizedBox(
                         height: 52,
@@ -436,7 +620,7 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                                   size: 20),
                           label: Text(
                             _isProcessing
-                                ? 'Running OCR Extraction...'
+                                ? 'Server may be waking up, please wait…'
                                 : 'Extract Schedule with OCR',
                             style: const TextStyle(fontSize: 15),
                           ),

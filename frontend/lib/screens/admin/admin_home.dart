@@ -38,6 +38,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   Map<String, dynamic> _scheduleStats = {};
   Map<String, dynamic> _userStats = {};
   bool _isLoadingStats = false;
+  bool _isRefreshing = false;
 
   @override
   void initState() {
@@ -50,9 +51,49 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
     });
   }
 
+  Future<void> _refreshAllDashboardData({bool showFeedback = false}) async {
+    if (!mounted) return;
+    setState(() => _isRefreshing = true);
+    try {
+      final schedSvc = Provider.of<ScheduleService>(context, listen: false);
+      final smsSvc = Provider.of<SmsAutoService>(context, listen: false);
+
+      await Future.wait([
+        _loadDashboardStats(),
+        _loadNotifications(),
+        schedSvc.fetchAllSchedules(),
+        smsSvc.loadSettings(),
+      ]);
+
+      if (mounted && showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Dashboard overview refreshed successfully.'),
+            duration: Duration(seconds: 2),
+            backgroundColor: AppColors.emerald,
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted && showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not refresh all dashboard data. Please try again.'),
+            duration: Duration(seconds: 2),
+            backgroundColor: AppColors.amber,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isRefreshing = false);
+    }
+  }
+
   Future<void> _loadDashboardStats() async {
     if (!mounted) return;
-    setState(() => _isLoadingStats = true);
+    if (_scheduleStats.isEmpty && _userStats.isEmpty) {
+      setState(() => _isLoadingStats = true);
+    }
     try {
       final svc = Provider.of<DailyScheduleService>(context, listen: false);
       final schedStats = await svc.fetchStats();
@@ -122,14 +163,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                   topRight: Radius.circular(28),
                 ),
                 child: RefreshIndicator(
-                  onRefresh: () async {
-                    await _loadDashboardStats();
-                    await _loadNotifications();
-                    if (mounted) {
-                      await Provider.of<ScheduleService>(context, listen: false)
-                          .fetchAllSchedules();
-                    }
-                  },
+                  onRefresh: () => _refreshAllDashboardData(showFeedback: false),
                   color: AppColors.emerald,
                   child: CustomScrollView(
                     physics: const AlwaysScrollableScrollPhysics(),
@@ -137,12 +171,24 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                       // ── 1. Dashboard Overview Header ───────────────────
                       _buildSectionHeader(
                         'Dashboard Overview',
-                        trailing: IconButton(
-                          icon: const Icon(Icons.refresh_rounded,
-                              size: 18, color: AppColors.textSecondary),
-                          tooltip: 'Refresh statistics',
-                          onPressed: _loadDashboardStats,
-                        ),
+                        trailing: _isRefreshing
+                            ? const Padding(
+                                padding: EdgeInsets.all(8.0),
+                                child: SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: AppColors.emerald,
+                                  ),
+                                ),
+                              )
+                            : IconButton(
+                                icon: const Icon(Icons.refresh_rounded,
+                                    size: 20, color: AppColors.textSecondary),
+                                tooltip: 'Refresh statistics & data',
+                                onPressed: () => _refreshAllDashboardData(showFeedback: true),
+                              ),
                       ),
 
                       // ── Real Database Stats Grid ───────────────────────
@@ -163,6 +209,13 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                       ),
 
                       // ── 3. Schedule Sections Grid ──────────────────────
+                      // User-defined order:
+                      // 1. Update Timetable
+                      // 2. Published Schedules
+                      // 3. Draft Schedules
+                      // 4. Schedule Updates
+                      // 5. Manual Entry
+                      // 6. Master Timetable
                       _buildSectionHeader('Schedule Publishing & Timetables'),
                       SliverToBoxAdapter(
                         child: Padding(
@@ -176,57 +229,11 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                             childAspectRatio: 1.15,
                             children: [
                               _ActionCard(
-                                icon: Icons.playlist_add_check_rounded,
-                                title: 'Published Schedules',
-                                subtitle: 'View live bus runs',
-                                color: AppColors.emerald,
-                                onTap: () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        const DailyScheduleHistoryScreen(),
-                                  ),
-                                ),
-                              ),
-                              _ActionCard(
-                                icon: Icons.edit_calendar_rounded,
-                                title: 'Draft Schedules',
-                                subtitle: 'Pending daily plans',
-                                color: AppColors.amber,
-                                onTap: () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        const DailyScheduleHistoryScreen(),
-                                  ),
-                                ),
-                              ),
-                              _ActionCard(
-                                icon: Icons.history_rounded,
-                                title: 'Schedule Updates',
-                                subtitle: 'Audit log & versions',
-                                color: const Color(0xFF5E6AD2),
-                                onTap: () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        const DailyScheduleHistoryScreen(),
-                                  ),
-                                ),
-                              ),
-                              _ActionCard(
-                                icon: Icons.table_view_rounded,
-                                title: 'Master Timetable',
-                                subtitle: 'View master schedules',
-                                color: AppColors.navy,
-                                onTap: () => _openScheduleList(
-                                    context, ScheduleListFilter.all),
-                              ),
-                              _ActionCard(
                                 icon: Icons.document_scanner_rounded,
                                 title: 'Update Timetable',
                                 subtitle: 'Upload transport schedule',
                                 color: AppColors.navy,
+                                badge: 'OCR / PDF',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -236,10 +243,43 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                 ),
                               ),
                               _ActionCard(
+                                icon: Icons.playlist_add_check_rounded,
+                                title: 'Published Schedules',
+                                subtitle: 'View live bus runs',
+                                color: AppColors.emerald,
+                                badge: 'LIVE',
+                                onTap: () => _openScheduleList(
+                                    context, ScheduleListFilter.published),
+                              ),
+                              _ActionCard(
+                                icon: Icons.edit_calendar_rounded,
+                                title: 'Draft Schedules',
+                                subtitle: 'Pending daily plans',
+                                color: AppColors.amber,
+                                badge: 'DRAFT',
+                                onTap: () => _openScheduleList(
+                                    context, ScheduleListFilter.drafts),
+                              ),
+                              _ActionCard(
+                                icon: Icons.history_rounded,
+                                title: 'Schedule Updates',
+                                subtitle: 'Audit log & versions',
+                                color: const Color(0xFF5E6AD2),
+                                badge: 'HISTORY',
+                                onTap: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        const DailyScheduleHistoryScreen(),
+                                  ),
+                                ),
+                              ),
+                              _ActionCard(
                                 icon: Icons.edit_note_rounded,
                                 title: 'Manual Entry',
                                 subtitle: 'Add master routes',
                                 color: AppColors.emerald,
+                                badge: 'MANUAL',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -247,6 +287,15 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                         const ManualEntryScreen(),
                                   ),
                                 ),
+                              ),
+                              _ActionCard(
+                                icon: Icons.table_view_rounded,
+                                title: 'Master Timetable',
+                                subtitle: 'View master schedules',
+                                color: AppColors.navy,
+                                badge: 'MASTER',
+                                onTap: () => _openScheduleList(
+                                    context, ScheduleListFilter.all),
                               ),
                             ],
                           ),
@@ -267,10 +316,11 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                             childAspectRatio: 1.15,
                             children: [
                               _ActionCard(
-                                icon: Icons.people_rounded,
+                                icon: Icons.badge_outlined,
                                 title: 'Student Management',
                                 subtitle: 'Directory & Search',
                                 color: AppColors.navy,
+                                badge: 'DIRECTORY',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -282,8 +332,9 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                               _ActionCard(
                                 icon: Icons.file_upload_rounded,
                                 title: 'Upload Student Excel',
-                                subtitle: 'Import XLSX / CSV',
+                                subtitle: 'Bulk Import XLSX / CSV',
                                 color: AppColors.emerald,
+                                badge: 'EXCEL IMPORT',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -297,6 +348,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                 title: 'Route Allocations',
                                 subtitle: 'Per-route load & counts',
                                 color: const Color(0xFF5E6AD2),
+                                badge: 'CAPACITY',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -310,6 +362,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                 title: 'Route Fleet',
                                 subtitle: 'Stops & boarding points',
                                 color: AppColors.emerald,
+                                badge: 'ROUTES & STOPS',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -320,10 +373,11 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                 ),
                               ),
                               _ActionCard(
-                                icon: Icons.directions_bus_rounded,
+                                icon: Icons.directions_bus_filled_rounded,
                                 title: 'Bus Management',
                                 subtitle: 'Active fleet & numbers',
                                 color: const Color(0xFF0284C7),
+                                badge: 'BUS FLEET',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -1304,23 +1358,6 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
     );
   }
 
-  void _showComingSoonSnackBar(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          children: [
-            const Icon(Icons.info_outline_rounded,
-                color: Colors.white, size: 20),
-            const SizedBox(width: 10),
-            Expanded(child: Text(message)),
-          ],
-        ),
-        backgroundColor: AppColors.navy,
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
   Future<void> _showBroadcastDialog(BuildContext context) async {
     await _showAlertEditor(context);
   }
@@ -1519,6 +1556,7 @@ class _ActionCard extends StatelessWidget {
   final Color color;
   final VoidCallback? onTap;
   final bool comingSoon;
+  final String? badge;
 
   const _ActionCard({
     required this.icon,
@@ -1527,6 +1565,7 @@ class _ActionCard extends StatelessWidget {
     required this.color,
     required this.onTap,
     this.comingSoon = false,
+    this.badge,
   });
 
   @override
@@ -1559,7 +1598,26 @@ class _ActionCard extends StatelessWidget {
                       ),
                       child: Icon(icon, color: color, size: 20),
                     ),
-                    if (comingSoon)
+                    if (badge != null && badge!.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: color.withAlpha(20),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: color.withAlpha(70)),
+                        ),
+                        child: Text(
+                          badge!,
+                          style: TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.5,
+                            color: color,
+                          ),
+                        ),
+                      )
+                    else if (comingSoon)
                       Container(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 6, vertical: 2),

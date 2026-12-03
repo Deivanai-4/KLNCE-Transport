@@ -53,8 +53,18 @@ class _RouteAllocationScreenState extends State<RouteAllocationScreen>
       });
     } catch (e) {
       if (!mounted) return;
+      // Sanitize the error so raw HTML or ApiException prefixes are never
+      // shown to the user. If the message somehow still contains HTML, replace
+      // it entirely with a friendly message.
+      String msg = e.toString()
+          .replaceAll('Exception: ', '')
+          .replaceAll(RegExp(r'ApiException \(\d+\):\s*'), '');
+      if (msg.contains('<!DOCTYPE') || msg.contains('<html')) {
+        msg = 'Server returned an unexpected response. Please wait a moment and tap Retry.';
+      }
+      if (msg.length > 200) msg = '${msg.substring(0, 197)}…';
       setState(() {
-        _error = e.toString().replaceAll('Exception: ', '');
+        _error = msg;
         _isLoading = false;
       });
     }
@@ -472,8 +482,14 @@ class _StudentsListSheetState extends State<_StudentsListSheet> {
       });
     } catch (e) {
       if (!mounted) return;
+      String msg = e.toString()
+          .replaceAll('Exception: ', '')
+          .replaceAll(RegExp(r'ApiException \(\d+\):\s*'), '');
+      if (msg.contains('<!DOCTYPE') || msg.contains('<html')) {
+        msg = 'Server returned an unexpected response. Please try again.';
+      }
       setState(() {
-        _error = e.toString();
+        _error = msg;
         _isLoading = false;
       });
     }

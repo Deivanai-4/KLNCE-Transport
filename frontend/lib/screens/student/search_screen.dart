@@ -258,7 +258,7 @@ class _SearchScreenState extends State<SearchScreen>
                             busSvc.lastQuery,
                           )
                         : busSvc.lastQuery.isNotEmpty
-                            ? _buildNoResults(busSvc.lastQuery)
+                            ? _buildNoResults(busSvc.lastQuery, busSvc)
                             : _buildQuickAccess(),
           ),
         ],
@@ -353,7 +353,37 @@ class _SearchScreenState extends State<SearchScreen>
     );
   }
 
-  Widget _buildNoResults(String query) {
+  Widget _buildNoResults(String query, BusService busSvc) {
+    final isNightClosed =
+        busSvc.hasActiveTripMetadata && busSvc.activeTrip == null;
+    final activeTrip = busSvc.activeTrip;
+    final isWrongTripWindow = busSvc.hasActiveTripMetadata &&
+        activeTrip != null &&
+        _selectedTrip != activeTrip;
+
+    final String heading;
+    final String subtitle;
+    final IconData icon;
+    if (isNightClosed) {
+      icon = Icons.nightlight_round;
+      heading = 'Service Inactive Overnight';
+      subtitle =
+          'Bus schedules are inactive from 9:00 PM to 12:00 AM IST.\nMorning schedules resume at midnight (IST).';
+    } else if (isWrongTripWindow) {
+      final activeLabel = activeTrip == 'incoming'
+          ? 'To campus (Morning)'
+          : 'From campus (Afternoon/Evening)';
+      icon = Icons.schedule_rounded;
+      heading = 'Trip Window Inactive';
+      subtitle =
+          'Only $activeLabel schedules are currently active under IST hours.';
+    } else {
+      icon = Icons.search_off_rounded;
+      heading = 'No Buses Found';
+      subtitle =
+          'No bus passes through "$query".\nTry a nearby area or check spelling.';
+    }
+
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -367,41 +397,55 @@ class _SearchScreenState extends State<SearchScreen>
                 color: AppColors.amber.withOpacity(0.1),
                 borderRadius: BorderRadius.circular(22),
               ),
-              child: const Icon(Icons.search_off_rounded,
-                  size: 44, color: AppColors.amber),
+              child: Icon(icon, size: 44, color: AppColors.amber),
             ),
             const SizedBox(height: 20),
-            const Text('No Buses Found',
-                style: TextStyle(
+            Text(heading,
+                style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
                     color: AppColors.textPrimary)),
             const SizedBox(height: 8),
             Text(
-              'No bus passes through "$query".\nTry a nearby area or check spelling.',
+              subtitle,
               textAlign: TextAlign.center,
               style:
                   const TextStyle(color: AppColors.textSecondary, fontSize: 13),
             ),
             const SizedBox(height: 24),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: _quickStops
-                  .take(4)
-                  .map((s) => ActionChip(
-                        label: Text(s, style: const TextStyle(fontSize: 12)),
-                        onPressed: () => _quickSearch(s),
-                        backgroundColor: AppColors.emerald.withOpacity(0.08),
-                        labelStyle: const TextStyle(
-                            color: AppColors.emeraldDark,
-                            fontWeight: FontWeight.w600),
-                        side: const BorderSide(
-                            color: AppColors.emerald, width: 0.5),
-                      ))
-                  .toList(),
-            ),
+            if (isWrongTripWindow)
+              ElevatedButton.icon(
+                onPressed: () {
+                  setState(() {
+                    _selectedTrip = activeTrip;
+                    _manuallySelectedTrip = false;
+                  });
+                  _search(_searchCtrl.text);
+                },
+                icon: const Icon(Icons.swap_horiz_rounded),
+                label: Text(
+                  'Switch to ${activeTrip == 'incoming' ? 'To campus' : 'From campus'}',
+                ),
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: _quickStops
+                    .take(4)
+                    .map((s) => ActionChip(
+                          label: Text(s, style: const TextStyle(fontSize: 12)),
+                          onPressed: () => _quickSearch(s),
+                          backgroundColor: AppColors.emerald.withOpacity(0.08),
+                          labelStyle: const TextStyle(
+                              color: AppColors.emeraldDark,
+                              fontWeight: FontWeight.w600),
+                          side: const BorderSide(
+                              color: AppColors.emerald, width: 0.5),
+                        ))
+                    .toList(),
+              ),
           ],
         ),
       ),

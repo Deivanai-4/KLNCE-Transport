@@ -18,7 +18,7 @@ A unified smart transport and college bus management platform for **K.L.N. Colle
    - **Offline Access:** Timetables cached locally via SQLite (`sqflite`). Works without internet on campus.
    - Live GPS tracking of college buses on Google Maps.
 3. **Admin Web Dashboard (Flutter Web)**
-   - Laptop-optimized dashboard deployed on Vercel.
+   - Laptop-optimized dashboard deployed on Render.
    - Schedule upload, verification, and 1-click publishing.
    - Manual timetable entry and route editor.
    - Push notifications to all student devices via Firebase Cloud Messaging (FCM).
