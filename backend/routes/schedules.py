@@ -12,7 +12,7 @@ from flask import Blueprint, request, jsonify, send_from_directory, current_app
 from pymongo.errors import PyMongoError
 
 from models.database import get_db, get_mongo_client, get_next_sequence
-from models.schedule import ScheduleDocument
+from models.schedule import ScheduleDocument, _doc_to_obj
 from models.bus_route import BusRoute
 from models.route_stop import RouteStop
 from routes.auth import admin_required, get_authenticated_user
@@ -74,10 +74,15 @@ def list_all_schedules():
     results = []
     for d in docs:
         try:
-            sched_obj = ScheduleDocument._doc_to_obj(d)
+            sched_obj = _doc_to_obj(d)
             results.append(sched_obj.to_dict(include_routes=False))
-        except Exception:
-            current_app.logger.warning('Skipping malformed schedule doc _id=%s', d.get('_id'))
+        except Exception as exc:
+            current_app.logger.warning(
+                'Skipping malformed schedule doc _id=%s: %s',
+                d.get('_id'),
+                exc,
+                exc_info=True,
+            )
 
     return jsonify({'schedules': results, 'total': len(results)}), 200
 

@@ -158,6 +158,53 @@ class MongoDBBackendIntegrationTests(unittest.TestCase):
         self.assertEqual(get_resp.status_code, 200)
         self.assertEqual(get_resp.get_json()['schedule']['title'], 'Even Semester Timetable')
 
+    def test_list_all_schedules_returns_draft_published_and_archived(self):
+        ScheduleDocument(
+            title='Draft Timetable',
+            status='draft',
+            trip_direction='incoming',
+            effective_date='2026-11-18',
+        ).save()
+        ScheduleDocument(
+            title='Published Timetable',
+            status='published',
+            trip_direction='outgoing',
+            effective_date='2026-11-19',
+        ).save()
+        ScheduleDocument(
+            title='Archived Timetable',
+            status='archived',
+            trip_direction='incoming',
+            effective_date='2026-11-10',
+        ).save()
+
+        resp = self.client.get('/api/schedules', headers=self.admin_headers)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        schedules = data['schedules']
+        self.assertEqual(len(schedules), 3)
+        self.assertEqual(data['total'], len(schedules))
+        self.assertEqual(
+            {s['status'] for s in schedules},
+            {'draft', 'published', 'archived'},
+        )
+        self.assertEqual(
+            {s['title'] for s in schedules},
+            {'Draft Timetable', 'Published Timetable', 'Archived Timetable'},
+        )
+
+        # Genuine serialization error logs exception details and only skips the broken doc
+        self.db['schedule_documents'].insert_one(
+            {'_id': 999, 'title': 'Broken', 'created_at': 'not-a-datetime'}
+        )
+        with self.assertLogs(level='WARNING') as logs:
+            partial_resp = self.client.get('/api/schedules', headers=self.admin_headers)
+        self.assertEqual(partial_resp.status_code, 200)
+        self.assertEqual(partial_resp.get_json()['total'], 3)
+        self.assertTrue(
+            any('Skipping malformed schedule doc _id=999' in m and 'isoformat' in m for m in logs.output)
+        )
+
     def test_update_draft_routes_protected(self):
         # 1. Create schedule
         sched = ScheduleDocument(title='Draft Sched', status='draft', trip_direction='incoming')
