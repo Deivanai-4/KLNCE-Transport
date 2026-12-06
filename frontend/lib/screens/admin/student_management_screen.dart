@@ -418,6 +418,9 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
       backgroundColor: AppColors.surface,
       appBar: AppBar(
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         title: const Text(
           'Student Management',
@@ -426,7 +429,7 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.alt_route_rounded),
-            tooltip: 'Route Allocations',
+            tooltip: 'Student Allocations',
             onPressed: () => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const RouteAllocationScreen()),

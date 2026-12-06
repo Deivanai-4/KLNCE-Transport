@@ -9,12 +9,14 @@ import time
 import base64
 from datetime import datetime, date
 from flask import Blueprint, request, jsonify, send_from_directory, current_app
-from pymongo.errors import PyMongoError
+from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+from pymongo.errors import ConfigurationError, OperationFailure, PyMongoError
 
 from models.database import get_db, get_mongo_client, get_next_sequence
 from models.schedule import ScheduleDocument, _doc_to_obj
 from models.bus_route import BusRoute
 from models.route_stop import RouteStop
+from models.user import User
 from routes.auth import admin_required, get_authenticated_user
 from services.schedule_visibility import (
     is_trip_visible,
@@ -23,20 +25,95 @@ from services.schedule_visibility import (
 )
 from services.storage_service import save_uploaded_file, save_uploaded_bytes, get_file_path
 from services.firebase_service import send_notification_to_all
-from ocr.preprocessor import preprocess_image
 from ocr.pdf_converter import iter_pdf_page_images, PdfPageLimitError
 from ocr.extractor import (
-    extract_schedule_from_image,
     ocr_execution_slot,
     OcrConcurrencyBusyError,
     OcrEngineUnavailableError,
 )
-from ocr.parser import parse_schedule_data
+from ocr.row_parser import parse_rows
+from ocr.table_ocr import TableNotFoundError, read_timetable
 
 MAX_OCR_SECONDS = 90
 ALLOWED_UPLOAD_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.pdf'}
 
 schedules_bp = Blueprint('schedules_bp', __name__, url_prefix='/api/schedules')
+
+
+def _optional_user():
+    """Return the active user for a valid Bearer token, otherwise None."""
+    try:
+        verify_jwt_in_request()
+        user = User.find_by_email(get_jwt_identity())
+    except Exception:
+        return None
+    return user if user and user.is_active else None
+
+
+def _transactions_unsupported(exc) -> bool:
+    # MongoDB code 20: "Transaction numbers are only allowed on a replica set member or mongos"
+    return getattr(exc, 'code', None) == 20 and 'Transaction numbers' in str(exc)
+
+
+def _run_atomically(client, in_transaction, without_transaction):
+    """
+    Run a write inside a transaction. The non-transactional path is used ONLY when
+    the server cannot do transactions at all; every other failure is raised so that
+    the aborted transaction leaves existing data untouched.
+    """
+    try:
+        session = client.start_session()
+    except (NotImplementedError, ConfigurationError):
+        without_transaction()
+        return
+    try:
+        with session:
+            with session.start_transaction():
+                in_transaction(session)
+    except OperationFailure as exc:
+        if not _transactions_unsupported(exc):
+            raise
+        without_transaction()
+
+
+def _delete_routes(db, route_ids):
+    if route_ids:
+        db['route_stops'].delete_many({'bus_route_id': {'$in': route_ids}})
+        db['bus_routes'].delete_many({'_id': {'$in': route_ids}})
+
+
+def _insert_routes_or_clean_up(db, route_docs, stop_docs):
+    """Insert new routes and stops; remove only these new documents on failure."""
+    try:
+        if route_docs:
+            db['bus_routes'].insert_many(route_docs)
+        if stop_docs:
+            db['route_stops'].insert_many(stop_docs)
+    except Exception:
+        _delete_routes(db, [d['_id'] for d in route_docs])
+        raise
+
+
+def _known_codes_and_stops():
+    """Existing bus codes and stop names, read only, used to flag unfamiliar OCR values."""
+    db = get_db()
+    published = [d['_id'] for d in db['schedule_documents'].find({'status': 'published'}, {'_id': 1})]
+    codes = db['bus_routes'].distinct('bus_code', {'schedule_id': {'$in': published}})
+    stops = []
+    for doc in db['master_stops'].find({}, {'standard_name_en': 1, 'standard_name_ta': 1}):
+        stops += [doc.get('standard_name_en'), doc.get('standard_name_ta')]
+    return codes, [s for s in stops if s]
+
+
+def _extract_with_tesseract(saved_path, file_type, trip_direction, college, deadline):
+    if file_type == 'pdf':
+        rows = []
+        for page_path in iter_pdf_page_images(saved_path, dpi=220):
+            rows += read_timetable(page_path, deadline)
+    else:
+        rows = read_timetable(saved_path, deadline)
+    codes, stops = _known_codes_and_stops()
+    return parse_rows(rows, trip_direction, college, codes, stops)
 
 
 @schedules_bp.route('/published', methods=['GET'])
@@ -94,11 +171,14 @@ def get_schedule_detail(schedule_id: int):
     schedule = ScheduleDocument.find_by_id(schedule_id)
     if not schedule:
         return jsonify({'error': 'Schedule not found'}), 404
-    if (
-        schedule.status == 'published'
-        and not is_trip_visible(schedule.trip_direction, now)
-    ):
-        return jsonify({'error': 'Schedule is not currently available'}), 404
+    user = _optional_user()
+    if not (user and user.role == 'admin'):
+        if schedule.status != 'published':
+            if user is None:
+                return jsonify({'error': 'A valid Bearer token is required'}), 401
+            return jsonify({'error': 'Forbidden: Admin access required'}), 403
+        if not is_trip_visible(schedule.trip_direction, now):
+            return jsonify({'error': 'Schedule is not currently available'}), 404
     return jsonify({'schedule': schedule.to_dict(include_routes=True)}), 200
 
 
@@ -266,32 +346,21 @@ def create_manual_schedule():
     client = get_mongo_client()
     db = get_db()
 
-    try:
-        # Check if replica set transaction is supported
-        use_transaction = getattr(client, 'is_mongos', False) or getattr(client, 'topology_description', None) is not None
-        if hasattr(client, 'start_session'):
-            try:
-                with client.start_session() as session:
-                    with session.start_transaction():
-                        db['schedule_documents'].insert_one(schedule_doc, session=session)
-                        if bus_route_docs:
-                            db['bus_routes'].insert_many(bus_route_docs, session=session)
-                        if route_stop_docs:
-                            db['route_stops'].insert_many(route_stop_docs, session=session)
-            except Exception as txn_err:
-                # If transactions are not supported on this topology, insert directly
-                current_app.logger.warning("Transaction fallback to direct insert: %s", txn_err)
-                db['schedule_documents'].insert_one(schedule_doc)
-                if bus_route_docs:
-                    db['bus_routes'].insert_many(bus_route_docs)
-                if route_stop_docs:
-                    db['route_stops'].insert_many(route_stop_docs)
-        else:
+    def _insert_in_transaction(session):
+        db['schedule_documents'].insert_one(schedule_doc, session=session)
+        db['bus_routes'].insert_many(bus_route_docs, session=session)
+        db['route_stops'].insert_many(route_stop_docs, session=session)
+
+    def _insert_without_transaction():
+        _insert_routes_or_clean_up(db, bus_route_docs, route_stop_docs)
+        try:
             db['schedule_documents'].insert_one(schedule_doc)
-            if bus_route_docs:
-                db['bus_routes'].insert_many(bus_route_docs)
-            if route_stop_docs:
-                db['route_stops'].insert_many(route_stop_docs)
+        except Exception:
+            _delete_routes(db, [d['_id'] for d in bus_route_docs])
+            raise
+
+    try:
+        _run_atomically(client, _insert_in_transaction, _insert_without_transaction)
     except Exception:
         current_app.logger.exception('Failed to create manual schedule draft')
         return jsonify({'error': 'Could not save the manual schedule'}), 500
@@ -389,53 +458,21 @@ def upload_and_extract_schedule():
             admin_id = get_authenticated_user().id
 
             ocr_started = time.monotonic()
-            all_extracted_records = []
-
             try:
-                if file_type == 'pdf':
-                    for page_img_path in iter_pdf_page_images(saved_path):
-                        if time.monotonic() - ocr_started > MAX_OCR_SECONDS:
-                            raise TimeoutError('PDF OCR exceeded server processing time budget.')
-                        records = extract_schedule_from_image(page_img_path)
-                        if records:
-                            all_extracted_records.extend(records)
-                else:
-                    enhanced_path = None
-                    try:
-                        try:
-                            enhanced_path = preprocess_image(saved_path)
-                            target_path = enhanced_path
-                        except Exception as prep_err:
-                            current_app.logger.warning('Image preprocessing skipped: %s', prep_err)
-                            target_path = saved_path
+                parsed_routes = _extract_with_tesseract(
+                    saved_path, file_type, trip_direction, college,
+                    ocr_started + MAX_OCR_SECONDS,
+                )
 
-                        if time.monotonic() - ocr_started > MAX_OCR_SECONDS:
-                            raise TimeoutError('Image OCR exceeded server processing time budget.')
-
-                        records = extract_schedule_from_image(target_path)
-                        if records:
-                            all_extracted_records.extend(records)
-                    finally:
-                        if enhanced_path and enhanced_path != saved_path and os.path.exists(enhanced_path):
-                            try:
-                                os.remove(enhanced_path)
-                            except OSError:
-                                pass
-                        gc.collect()
-
-                if not all_extracted_records:
-                    _cleanup_saved_file()
-                    return jsonify({
-                        'error': 'No readable timetable text was detected in the uploaded file. Please try a clearer image or use Manual Entry.'
-                    }), 422
-
-                parsed_routes = parse_schedule_data(all_extracted_records, college_default=college)
                 if not parsed_routes:
                     _cleanup_saved_file()
                     return jsonify({
                         'error': 'Text was detected, but no valid bus routes could be parsed. Please try a clearer image or use Manual Entry.'
                     }), 422
 
+            except TableNotFoundError as e:
+                _cleanup_saved_file()
+                return jsonify({'error': f'{e} Please use a flat, clear scan or Manual Entry.'}), 422
             except PdfPageLimitError as e:
                 _cleanup_saved_file()
                 return jsonify({'error': str(e)}), 400
@@ -476,6 +513,10 @@ def upload_and_extract_schedule():
                         display_order=idx + 1,
                     )
                     b_route.save()
+                    if r_data.get('review_flags'):
+                        get_db()['bus_routes'].update_one(
+                            {'_id': b_route.id}, {'$set': {'review_flags': r_data['review_flags']}}
+                        )
 
                     for s_idx, stop_name in enumerate(r_data.get('stops', [])):
                         r_stop = RouteStop(
@@ -518,9 +559,14 @@ def update_draft_routes(schedule_id: int):
         return jsonify({'error': 'Schedule not found'}), 404
 
     data = request.get_json(silent=True) or {}
-    routes_data = data.get('routes', [])
+    routes_data = data.get('routes')
     if not isinstance(routes_data, list):
         return jsonify({'error': 'Routes list is required'}), 400
+    if not routes_data and schedule.status == 'published':
+        return jsonify({'error': 'A published schedule cannot be saved with no routes'}), 400
+
+    # Saving edits must not silently take a published timetable away from students.
+    new_status = 'published' if schedule.status == 'published' else 'verified'
 
     # 1. Full Pre-Validation: validate every single route and stop before touching database
     validated_routes = []
@@ -528,14 +574,16 @@ def update_draft_routes(schedule_id: int):
         if not isinstance(r, dict):
             return jsonify({'error': f'Route {idx} format is invalid'}), 400
 
-        bus_code = str(r.get('bus_code', f'B{idx}')).strip().upper()
-        departure_time = str(r.get('departure_time', '08:00')).strip()
+        bus_code = str(r.get('bus_code') or '').strip().upper()
+        departure_time = str(r.get('departure_time') or '').strip()
         college = r.get('college', 'engineering')
         route_display_name = str(r.get('route_display_name', '')).strip()
         stops = r.get('stops', [])
 
         if not bus_code or len(bus_code) > 10:
             return jsonify({'error': f'Route {idx}: enter a valid bus code (max 10 chars)'}), 400
+        if not departure_time or len(departure_time) > 10:
+            return jsonify({'error': f'Route {idx}: enter a departure time'}), 400
 
         validated_stops = []
         for s_idx, stop in enumerate(stops, start=1):
@@ -560,6 +608,12 @@ def update_draft_routes(schedule_id: int):
             'route_display_name': route_display_name,
             'stops': validated_stops,
         })
+
+    # An OCR draft must not be saved with a route whose stops were never filled in.
+    if get_db()['bus_routes'].count_documents({'schedule_id': schedule.id, 'review_flags.0': {'$exists': True}}):
+        for idx, vr in enumerate(validated_routes, start=1):
+            if not vr['stops']:
+                return jsonify({'error': f'Route {idx}: add at least one stop'}), 400
 
     # 2. Prepare new documents with sequence IDs
     db = get_db()
@@ -596,60 +650,32 @@ def update_draft_routes(schedule_id: int):
                 'master_stop_id': None,
             })
 
-    # 3. Execute atomic swap using MongoDB transaction
+    # 3. Swap old routes for new ones
+    def _old_route_ids(**kwargs):
+        return [r['_id'] for r in db['bus_routes'].find({'schedule_id': schedule.id}, {'_id': 1}, **kwargs)]
+
+    def _swap_in_transaction(session):
+        old_ids = _old_route_ids(session=session)
+        if old_ids:
+            db['route_stops'].delete_many({'bus_route_id': {'$in': old_ids}}, session=session)
+            db['bus_routes'].delete_many({'_id': {'$in': old_ids}}, session=session)
+        if new_bus_route_docs:
+            db['bus_routes'].insert_many(new_bus_route_docs, session=session)
+        if new_route_stop_docs:
+            db['route_stops'].insert_many(new_route_stop_docs, session=session)
+        db['schedule_documents'].update_one(
+            {'_id': schedule.id}, {'$set': {'status': new_status}}, session=session
+        )
+
+    def _swap_without_transaction():
+        # Write the replacement first, so a failure never loses the existing routes.
+        old_ids = _old_route_ids()
+        _insert_routes_or_clean_up(db, new_bus_route_docs, new_route_stop_docs)
+        _delete_routes(db, old_ids)
+        db['schedule_documents'].update_one({'_id': schedule.id}, {'$set': {'status': new_status}})
+
     try:
-        # Check if transactions are supported
-        if hasattr(client, 'start_session'):
-            try:
-                with client.start_session() as session:
-                    with session.start_transaction():
-                        old_routes = list(db['bus_routes'].find({'schedule_id': schedule.id}, {'_id': 1}, session=session))
-                        old_route_ids = [r['_id'] for r in old_routes]
-
-                        if old_route_ids:
-                            db['route_stops'].delete_many({'bus_route_id': {'$in': old_route_ids}}, session=session)
-                        db['bus_routes'].delete_many({'schedule_id': schedule.id}, session=session)
-
-                        if new_bus_route_docs:
-                            db['bus_routes'].insert_many(new_bus_route_docs, session=session)
-                        if new_route_stop_docs:
-                            db['route_stops'].insert_many(new_route_stop_docs, session=session)
-
-                        db['schedule_documents'].update_one(
-                            {'_id': schedule.id},
-                            {'$set': {'status': 'verified'}},
-                            session=session
-                        )
-            except Exception as txn_err:
-                current_app.logger.warning("Transaction fallback to safe staging swap: %s", txn_err)
-                # Non-transactional fallback (only if topology doesn't support session transactions)
-                old_routes = list(db['bus_routes'].find({'schedule_id': schedule.id}, {'_id': 1}))
-                old_route_ids = [r['_id'] for r in old_routes]
-                if old_route_ids:
-                    db['route_stops'].delete_many({'bus_route_id': {'$in': old_route_ids}})
-                db['bus_routes'].delete_many({'schedule_id': schedule.id})
-                if new_bus_route_docs:
-                    db['bus_routes'].insert_many(new_bus_route_docs)
-                if new_route_stop_docs:
-                    db['route_stops'].insert_many(new_route_stop_docs)
-                db['schedule_documents'].update_one(
-                    {'_id': schedule.id},
-                    {'$set': {'status': 'verified'}}
-                )
-        else:
-            old_routes = list(db['bus_routes'].find({'schedule_id': schedule.id}, {'_id': 1}))
-            old_route_ids = [r['_id'] for r in old_routes]
-            if old_route_ids:
-                db['route_stops'].delete_many({'bus_route_id': {'$in': old_route_ids}})
-            db['bus_routes'].delete_many({'schedule_id': schedule.id})
-            if new_bus_route_docs:
-                db['bus_routes'].insert_many(new_bus_route_docs)
-            if new_route_stop_docs:
-                db['route_stops'].insert_many(new_route_stop_docs)
-            db['schedule_documents'].update_one(
-                {'_id': schedule.id},
-                {'$set': {'status': 'verified'}}
-            )
+        _run_atomically(client, _swap_in_transaction, _swap_without_transaction)
     except Exception:
         current_app.logger.exception('Failed to update draft routes for schedule %s', schedule_id)
         return jsonify({'error': 'Could not update draft routes'}), 500
@@ -671,22 +697,27 @@ def publish_schedule(schedule_id: int):
     now_utc = datetime.utcnow()
     db = get_db()
 
-    # Archive previous published schedule for the same direction and college
-    db['schedule_documents'].update_many(
-        {
-            '_id': {'$ne': schedule.id},
-            'status': 'published',
-            'trip_direction': schedule.trip_direction,
-        },
-        {'$set': {'status': 'archived'}}
-    )
+    # An OCR draft with flagged values must be reviewed and saved before publishing.
+    if db['bus_routes'].count_documents({'schedule_id': schedule.id, 'review_flags.0': {'$exists': True}}):
+        return jsonify({'error': 'Review and save the flagged routes before publishing'}), 400
 
-    # Publish this schedule
+    # Publish this schedule first, so students are never left with nothing
     schedule.status = 'published'
     schedule.verified_by = admin_id
     schedule.verified_at = now_utc
     schedule.published_at = now_utc
     schedule.save()
+
+    # Archive what it replaces: same direction and same college.
+    # A 'both' schedule replaces every college's schedule for that direction.
+    replaced = {
+        '_id': {'$ne': schedule.id},
+        'status': 'published',
+        'trip_direction': schedule.trip_direction,
+    }
+    if schedule.college != 'both':
+        replaced['college'] = schedule.college
+    db['schedule_documents'].update_many(replaced, {'$set': {'status': 'archived'}})
 
     # Trigger FCM notification
     send_notification_to_all(
@@ -702,6 +733,7 @@ def publish_schedule(schedule_id: int):
 
 
 @schedules_bp.route('/files/<filename>', methods=['GET'])
+@admin_required
 def get_uploaded_file(filename: str):
     """Serves the original uploaded image or PDF document."""
     from services.storage_service import UPLOAD_FOLDER

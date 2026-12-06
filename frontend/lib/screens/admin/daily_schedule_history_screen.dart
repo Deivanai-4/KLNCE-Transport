@@ -168,6 +168,9 @@ class _DailyScheduleHistoryScreenState
       backgroundColor: AppColors.surface,
       appBar: AppBar(
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         title: const Text(
           'Schedule History',

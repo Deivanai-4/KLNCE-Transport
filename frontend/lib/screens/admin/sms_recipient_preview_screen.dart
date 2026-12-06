@@ -354,6 +354,9 @@ class _SmsRecipientPreviewScreenState extends State<SmsRecipientPreviewScreen> {
       appBar: AppBar(
         title: Text(_currentStep == 0 ? 'Recipient Preview' : 'Confirm SMS Broadcast'),
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
       ),
       body: _isLoadingPreview

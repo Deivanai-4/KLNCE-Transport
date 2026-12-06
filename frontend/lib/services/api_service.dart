@@ -186,7 +186,10 @@ class ApiService {
     // ── First attempt ────────────────────────────────────────────────────────
     try {
       final res = await sendRequest(targetUrl);
-      if (_isBadGateway(res, targetUrl)) {
+      // A request that is not retried keeps the server's JSON error
+      // (for example "another extraction is in progress").
+      final hasServerMessage = !retryColdStart && _isJsonError(res);
+      if (_isBadGateway(res, targetUrl) && !hasServerMessage) {
         throw http.ClientException('Server returned gateway status ${res.statusCode}');
       }
       statusNotifier.value = null;
@@ -238,6 +241,15 @@ class ApiService {
       res.statusCode == 502 ||
       res.statusCode == 503 ||
       (url.contains('loca.lt') && res.statusCode == 403);
+
+  static bool _isJsonError(http.Response res) {
+    try {
+      final body = jsonDecode(res.body);
+      return body is Map && body['error'] != null;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static bool _isNetworkError(Object e) =>
       e is SocketException ||
