@@ -41,9 +41,12 @@ def iter_pdf_page_images(
             "pdf2image library is required to process PDF schedules. Install poppler and pdf2image."
         ) from exc
 
+    poppler_path = os.environ.get('POPPLER_PATH', '').strip() or None
+    poppler_kwargs = {'poppler_path': poppler_path} if poppler_path else {}
+
     try:
         from pdf2image import pdfinfo_from_path
-        info = pdfinfo_from_path(pdf_path)
+        info = pdfinfo_from_path(pdf_path, **poppler_kwargs)
         total_pages = int(info.get("Pages", 0)) if isinstance(info, dict) else 0
     except Exception:
         total_pages = 0
@@ -64,12 +67,14 @@ def iter_pdf_page_images(
                 dpi=dpi,
                 first_page=page_num,
                 last_page=page_num,
+                **poppler_kwargs,
             )
         except PdfPageLimitError:
             raise
         except Exception as exc:
-            if page_num == 1:
-                raise RuntimeError(f"Failed to convert PDF to images: {exc}") from exc
+            # With a known page count, a failed page must not give a partial timetable.
+            if page_num == 1 or total_pages > 0:
+                raise RuntimeError(f"Failed to convert PDF page {page_num}: {exc}") from exc
             break
 
         if not pages:
@@ -132,9 +137,12 @@ def pdf_to_images(
             "pdf2image library is required to process PDF schedules. Install poppler and pdf2image."
         ) from exc
 
+    poppler_path = os.environ.get('POPPLER_PATH', '').strip() or None
+    poppler_kwargs = {'poppler_path': poppler_path} if poppler_path else {}
+
     try:
         from pdf2image import pdfinfo_from_path
-        info = pdfinfo_from_path(pdf_path)
+        info = pdfinfo_from_path(pdf_path, **poppler_kwargs)
         total_pages = int(info.get("Pages", 0)) if isinstance(info, dict) else 0
     except Exception:
         total_pages = 0
@@ -157,6 +165,7 @@ def pdf_to_images(
                     dpi=dpi,
                     first_page=page_num,
                     last_page=page_num,
+                    **poppler_kwargs,
                 )
             except Exception as exc:
                 if page_num == 1:

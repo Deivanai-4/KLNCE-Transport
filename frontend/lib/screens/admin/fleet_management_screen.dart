@@ -146,6 +146,9 @@ class _FleetManagementScreenState extends State<FleetManagementScreen>
       backgroundColor: AppColors.surface,
       appBar: AppBar(
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,

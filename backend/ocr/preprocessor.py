@@ -15,53 +15,64 @@ MAX_OCR_IMAGE_DIMENSION = 1600
 
 
 def deskew(image: np.ndarray) -> np.ndarray:
-    """Detect and correct text tilt/skew in the scanned image."""
+    """Detect and correct text/table tilt using dominant near-horizontal lines."""
     import cv2
     import numpy as np
 
     gray = None
-    blur = None
-    thresh = None
-    coords = None
+    small = None
+    edges = None
     try:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if len(image.shape) == 3 else image
-        blur = cv2.GaussianBlur(gray, (5, 5), 0)
-        thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
-        del blur
-        blur = None
-
-        coords = np.column_stack(np.where(thresh > 0))
-        del thresh
-        thresh = None
-        if len(coords) < 10:
+        h, w = gray.shape[:2]
+        if min(h, w) < 20:
             return image
 
-        angle = cv2.minAreaRect(coords)[-1]
-        del coords
-        coords = None
+        # Analyze on a bounded copy so Hough line detection stays fast and light.
+        scale = min(1.0, 900.0 / float(max(h, w)))
+        small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else gray
+        edges = cv2.Canny(small, 50, 150, apertureSize=3)
+        min_len = max(30, int(small.shape[1] * 0.12))
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=min_len, minLineLength=min_len, maxLineGap=10)
 
-        if angle < -45:
-            angle = -(90 + angle)
-        elif angle > 45:
-            angle = 90 - angle
-        else:
-            angle = -angle
+        angle = 0.0
+        if lines is not None and len(lines) > 0:
+            angles = []
+            weights = []
+            for x1, y1, x2, y2 in lines[:, 0]:
+                dx = float(x2 - x1)
+                dy = float(y2 - y1)
+                length = float(np.hypot(dx, dy))
+                if length < min_len:
+                    continue
+                deg = float(np.degrees(np.arctan2(dy, dx)))
+                if deg > 90.0:
+                    deg -= 180.0
+                elif deg < -90.0:
+                    deg += 180.0
+                if abs(deg) <= 15.0:
+                    angles.append(deg)
+                    weights.append(length)
+            if angles:
+                order = np.argsort(angles)
+                sorted_angles = np.array(angles)[order]
+                sorted_weights = np.array(weights)[order]
+                cutoff = 0.5 * float(sorted_weights.sum())
+                idx = int(np.searchsorted(np.cumsum(sorted_weights), cutoff))
+                angle = float(sorted_angles[min(idx, len(sorted_angles) - 1)])
 
-        # If angle is small or negligible, don't rotate
-        if abs(angle) < 0.5 or abs(angle) > 45:
+        if abs(angle) < 0.5 or abs(angle) > 15.0:
             return image
 
-        (h, w) = image.shape[:2]
         center = (w // 2, h // 2)
-        M = cv2.getRotationMatrix2D(center, angle, 1.0)
-        rotated = cv2.warpAffine(
-            image, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+        return cv2.warpAffine(
+            image, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
         )
-        return rotated
     except Exception:
         return image
     finally:
-        del blur, thresh, coords
+        del small, edges
         if len(image.shape) == 3:
             del gray
 

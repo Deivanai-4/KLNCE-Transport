@@ -35,7 +35,7 @@ A unified smart transport and college bus management platform for **K.L.N. Colle
 | **Database** | MySQL 8.0 (UTF8MB4) | Relational storage for users, schedules, routes, stops, and GPS logs |
 | **Authentication** | Firebase Authentication | Email/password sign-in and Firebase ID tokens |
 | **Mobile Offline Cache** | SQLite (`sqflite`) | Offline timetable search and viewing on mobile devices |
-| **OCR Engine** | PaddleOCR & OpenCV / Tesseract | Bilingual Tamil + English table text extraction |
+| **OCR Engine** | Tesseract (tam+eng) & OpenCV | Bilingual Tamil + English table text extraction |
 | **Push Notifications** | Firebase Cloud Messaging (FCM) | Real-time push alerts to mobile phones |
 | **SMS Gateway** | MSG91 / GSM SIM Module | Direct cellular SMS for offline alerts |
 | **Live Maps & GPS** | Google Maps SDK + Geolocator | Real-time college bus location tracking |

@@ -118,11 +118,19 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
 
     setState(() => _isSaving = true);
     final svc = Provider.of<ScheduleService>(context, listen: false);
-    await svc.updateDraftRoutes(widget.schedule.id, _routes);
-    final published = await svc.publishSchedule(widget.schedule.id);
+    final saved = await svc.updateDraftRoutes(widget.schedule.id, _routes);
+    final published = saved && await svc.publishSchedule(widget.schedule.id);
     setState(() => _isSaving = false);
 
     if (!mounted) return;
+    if (!published) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text(
+            'Not published. Check that every route has a bus code and time, then try again.'),
+        backgroundColor: Colors.red,
+        behavior: SnackBarBehavior.floating,
+      ));
+    }
     if (published) {
       showDialog(
         context: context,

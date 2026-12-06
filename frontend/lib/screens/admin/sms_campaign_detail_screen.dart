@@ -71,6 +71,9 @@ class _SmsCampaignDetailScreenState extends State<SmsCampaignDetailScreen> {
       appBar: AppBar(
         title: Text(_campaign?.title ?? 'Campaign Details'),
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         actions: [
           IconButton(

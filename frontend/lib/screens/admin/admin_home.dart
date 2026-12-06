@@ -345,10 +345,10 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                               ),
                               _ActionCard(
                                 icon: Icons.hub_rounded,
-                                title: 'Route Allocations',
-                                subtitle: 'Per-route load & counts',
+                                title: 'Student Allocations',
+                                subtitle: 'Students per route & bus',
                                 color: const Color(0xFF5E6AD2),
-                                badge: 'CAPACITY',
+                                badge: 'STUDENT COUNTS',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -358,26 +358,11 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                                 ),
                               ),
                               _ActionCard(
-                                icon: Icons.alt_route_rounded,
-                                title: 'Route Fleet',
-                                subtitle: 'Stops & boarding points',
-                                color: AppColors.emerald,
-                                badge: 'ROUTES & STOPS',
-                                onTap: () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        const FleetManagementScreen(
-                                            initialTab: 1),
-                                  ),
-                                ),
-                              ),
-                              _ActionCard(
                                 icon: Icons.directions_bus_filled_rounded,
-                                title: 'Bus Management',
-                                subtitle: 'Active fleet & numbers',
+                                title: 'Buses & Routes',
+                                subtitle: 'Timetable buses & stops',
                                 color: const Color(0xFF0284C7),
-                                badge: 'BUS FLEET',
+                                badge: 'VIEW FLEET',
                                 onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(

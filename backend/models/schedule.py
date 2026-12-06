@@ -194,11 +194,13 @@ class ScheduleDocument:
                     "schedule_id": r.get("schedule_id", self.id),
                     "bus_code": r.get("bus_code", ""),
                     "route_display_name": r.get("route_display_name"),
-                    "departure_time": r.get("departure_time"),
+                    # An unread OCR time is sent as "" so the app does not show a default.
+                    "departure_time": r.get("departure_time") or ("" if r.get("review_flags") else None),
                     "college": r.get("college", "engineering"),
                     "display_order": r.get("display_order", 0),
                     "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), datetime) else str(r.get("created_at", "")),
                     "stops": stops_by_route.get(r["_id"], []),
+                    "review_flags": r.get("review_flags", []),
                 }
                 bus_routes.append(r_dict)
             data["bus_routes"] = bus_routes
@@ -258,7 +260,7 @@ class ScheduleDocument:
 
         doc = get_db()["schedule_documents"].find_one(
             query,
-            sort=[("effective_date", -1)]
+            sort=[("effective_date", -1), ("published_at", -1)]
         )
         return _doc_to_obj(doc) if doc else None
 

@@ -133,7 +133,7 @@ class _AnnouncementManagementScreenState
           indicatorColor: AppColors.emerald,
           indicatorWeight: 3,
           labelColor: AppColors.emerald,
-          unselectedLabelColor: AppColors.textSecondary,
+          unselectedLabelColor: AppColors.arts,
           tabs: const [
             Tab(text: 'Published', icon: Icon(Icons.campaign_rounded, size: 20)),
             Tab(text: 'Drafts', icon: Icon(Icons.edit_note_rounded, size: 20)),

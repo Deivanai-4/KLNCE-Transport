@@ -112,19 +112,13 @@ class OcrUploadStabilityTests(unittest.TestCase):
 
         temp_files_seen = []
 
-        def fake_extract(img_path):
+        def fake_extract(img_path, deadline=None):
             temp_files_seen.append(img_path)
             self.assertTrue(os.path.exists(img_path))
-            return [
-                {
-                    'text': '1 K Thirunagar, Harvey Patti, Pasumalai 8.00am',
-                    'box': [[10, 10], [300, 10], [300, 30], [10, 30]],
-                    'confidence': 0.96,
-                }
-            ]
+            return [{'bus_code': 'K', 'route': 'Thirunagar, Harvey Patti, Pasumalai', 'time': '8.00am', 'flags': []}]
 
         with patch('services.storage_service.UPLOAD_FOLDER', self.temp_upload_dir), \
-             patch('routes.schedules.extract_schedule_from_image', side_effect=fake_extract):
+             patch('routes.schedules.read_timetable', side_effect=fake_extract):
             resp = self.client.post(
                 '/api/schedules/upload',
                 json={
@@ -145,9 +139,9 @@ class OcrUploadStabilityTests(unittest.TestCase):
         self.assertEqual(len(sched['bus_routes']), 1)
         self.assertEqual(sched['bus_routes'][0]['bus_code'], 'K')
 
-        # Temp preprocessed image must be deleted; original saved upload preserved
+        # The reader uses the saved upload directly: no temp copies, original preserved
         self.assertEqual(len(temp_files_seen), 1)
-        self.assertFalse(os.path.exists(temp_files_seen[0]))
+        self.assertTrue(os.path.exists(temp_files_seen[0]))
         self.assertEqual(len(os.listdir(self.temp_upload_dir)), 1)
 
         # Admin review update -> publish -> student query compatibility
@@ -199,8 +193,8 @@ class OcrUploadStabilityTests(unittest.TestCase):
 
         with patch('services.storage_service.UPLOAD_FOLDER', self.temp_upload_dir), \
              patch(
-                 'routes.schedules.extract_schedule_from_image',
-                 side_effect=OcrEngineUnavailableError('PaddleOCR unavailable'),
+                 'routes.schedules.read_timetable',
+                 side_effect=OcrEngineUnavailableError('Server OCR unavailable'),
              ):
             resp = self.client.post(
                 '/api/schedules/upload',
@@ -223,7 +217,7 @@ class OcrUploadStabilityTests(unittest.TestCase):
 
         # Also test empty OCR output -> 422 without hardcoded template fallback
         with patch('services.storage_service.UPLOAD_FOLDER', self.temp_upload_dir), \
-             patch('routes.schedules.extract_schedule_from_image', return_value=[]):
+             patch('routes.schedules.read_timetable', return_value=[]):
             empty_resp = self.client.post(
                 '/api/schedules/upload',
                 json={
@@ -274,20 +268,14 @@ class OcrUploadStabilityTests(unittest.TestCase):
             self.assertEqual(first_page, last_page)
             return [Image.new('RGB', (400, 300), color=(255, 255, 255))]
 
-        def fake_extract(page_path):
+        def fake_extract(page_path, deadline=None):
             extracted_pages.append(page_path)
             # Only the current page temp file should exist right now
             self.assertTrue(os.path.exists(page_path))
             for prev in extracted_pages[:-1]:
                 self.assertFalse(os.path.exists(prev))
             page_no = len(extracted_pages)
-            return [
-                {
-                    'text': f'{page_no} K{page_no} StopA{page_no}, StopB{page_no} 8.0{page_no}am',
-                    'box': [],
-                    'confidence': 0.9,
-                }
-            ]
+            return [{'bus_code': f'K{page_no}', 'route': f'StopA{page_no}, StopB{page_no}', 'time': f'8.0{page_no}am', 'flags': []}]
 
         fake_pdf2image = SimpleNamespace(
             pdfinfo_from_path=lambda _p: {'Pages': 3},
@@ -296,7 +284,7 @@ class OcrUploadStabilityTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {'pdf2image': fake_pdf2image}), \
              patch('services.storage_service.UPLOAD_FOLDER', self.temp_upload_dir), \
-             patch('routes.schedules.extract_schedule_from_image', side_effect=fake_extract):
+             patch('routes.schedules.read_timetable', side_effect=fake_extract):
             resp = self.client.post(
                 '/api/schedules/upload',
                 json={
@@ -311,7 +299,7 @@ class OcrUploadStabilityTests(unittest.TestCase):
             )
 
         self.assertEqual(resp.status_code, 201)
-        self.assertEqual(convert_calls, [(150, 1, 1), (150, 2, 2), (150, 3, 3)])
+        self.assertEqual(convert_calls, [(220, 1, 1), (220, 2, 2), (220, 3, 3)])
         for temp_page in extracted_pages:
             self.assertFalse(os.path.exists(temp_page))
         self.assertEqual(len(resp.get_json()['schedule']['bus_routes']), 3)

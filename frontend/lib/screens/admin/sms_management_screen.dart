@@ -261,6 +261,9 @@ class _SmsManagementScreenState extends State<SmsManagementScreen>
       appBar: AppBar(
         title: const Text('SMS Management & Dispatch'),
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         elevation: 0,
         actions: [

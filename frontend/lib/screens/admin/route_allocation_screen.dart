@@ -93,9 +93,12 @@ class _RouteAllocationScreenState extends State<RouteAllocationScreen>
       backgroundColor: AppColors.surface,
       appBar: AppBar(
         backgroundColor: AppColors.navy,
+        titleTextStyle: AppColors.onNavyTitle,
+        iconTheme: AppColors.onNavyIcons,
+        systemOverlayStyle: AppColors.onNavyOverlay,
         foregroundColor: Colors.white,
         title: const Text(
-          'Route & Bus Allocations',
+          'Student Allocations',
           style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
         ),
         bottom: TabBar(

@@ -66,6 +66,21 @@ class AppColors {
   static const arts = Color(0xFF3B5C78);
   static const artsBg = Color(0xFFEAF0F5);
   static const engBg = Color(0xFFEAF4F2);
+
+  // For app bars with a navy background. The global app bar theme is for light
+  // bars and would otherwise paint dark text and icons on navy.
+  static const onNavyTitle = TextStyle(
+    fontSize: 18,
+    fontWeight: FontWeight.w700,
+    color: Colors.white,
+    letterSpacing: -0.2,
+  );
+  static const onNavyIcons = IconThemeData(color: Colors.white);
+  static const onNavyOverlay = SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+  );
 }
 
 class AppSpacing {
@@ -287,7 +302,8 @@ class KlnceTransportApp extends StatelessWidget {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadii.sm),
         ),
-        labelStyle: const TextStyle(fontSize: 12),
+        labelStyle:
+            const TextStyle(fontSize: 12, color: AppColors.textPrimary),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       ),
       textTheme: const TextTheme(
