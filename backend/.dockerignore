@@ -3,10 +3,13 @@
 **/.env
 **/.env.*
 .pytest_cache
+.git
 venv
 .venv
-uploads/*
+uploads
 tests
+backup_sqlalchemy
+*.log
 *.pem
 *.key
 firebase-credentials.json

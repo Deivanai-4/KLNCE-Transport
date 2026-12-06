@@ -1,18 +1,16 @@
 # render.yaml — KLNCE Smart Transport System Deployment Configuration
-# Deploy the Flask backend on Render.com
+# Deploy the Flask backend on Render.com using Docker (Tesseract eng+tam + Poppler)
 # Reference: https://render.com/docs/yaml-spec
 
 services:
   - type: web
     name: klnce-transport-api
-    runtime: python
-    plan: free           # Change to 'starter' or higher for production uptime
+    runtime: docker
+    plan: free           # Change to 'starter' or higher for production uptime & disks
     region: singapore    # Closest to India — change if needed
     rootDir: backend
-
-    buildCommand: pip install -r requirements.txt
-
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120
+    dockerfilePath: Dockerfile
+    dockerContext: .
 
     healthCheckPath: /api/health
 
@@ -20,13 +18,13 @@ services:
       - key: FLASK_ENV
         value: production
       - key: MONGODB_URI
-        sync: false           # Set manually in Render dashboard — never hardcode
+        sync: false           # Copy existing production value from current Render service
       - key: MONGODB_DATABASE
         value: klnce_transport
       - key: SECRET_KEY
-        generateValue: true   # Render generates a secure random value automatically
+        sync: false           # Retain existing production value — do NOT generate a new secret
       - key: JWT_SECRET_KEY
-        generateValue: true
+        sync: false           # Retain existing production value so active JWT sessions stay valid
       - key: JWT_ACCESS_TOKEN_EXPIRES_DAYS
         value: "30"
       - key: CORS_ORIGINS
@@ -35,9 +33,24 @@ services:
         value: "10485760"
       - key: UPLOAD_FOLDER
         value: uploads
+      - key: FIREBASE_CREDENTIALS
+        sync: false           # Optional: copy existing Firebase service-account JSON string if enabled
+      - key: FIREBASE_STORAGE_BUCKET
+        sync: false           # Optional: copy existing bucket name if configured
+      - key: GOOGLE_MAPS_API_KEY
+        sync: false           # Optional: copy existing key if configured
+      - key: MSG91_API_KEY
+        sync: false           # Optional: copy existing MSG91 key if SMS is enabled
+      - key: MSG91_SENDER_ID
+        sync: false           # Optional: copy existing sender ID if configured
+      - key: MSG91_FLOW_ID
+        sync: false           # Optional: copy existing MSG91 flow ID if configured
+      - key: MSG91_TEMPLATE_ID
+        sync: false           # Optional: copy existing MSG91 template ID if configured
 
-    # Persistent disk for uploaded Excel/CSV files (optional — free tier has no disk)
+    # Persistent disk for uploaded Excel/CSV/schedule files (optional — requires paid plan)
+    # In Docker WORKDIR /app, mountPath must be /app/uploads
     # disk:
     #   name: klnce-uploads
-    #   mountPath: /opt/render/project/src/uploads
+    #   mountPath: /app/uploads
     #   sizeGB: 1
