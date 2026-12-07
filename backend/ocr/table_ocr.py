@@ -281,7 +281,7 @@ def _read_batch(crops, lang, psm, whitelist=None, deadline=None):
         listing = os.path.join(folder, 'cells.txt')
         with open(listing, 'w', encoding='utf-8') as handle:
             handle.write('\n'.join(names) + '\n')
-        config = f'--psm {psm}'
+        config = f'--psm {psm} -c tessedit_do_invert=0'
         if whitelist:
             config += f' -c tessedit_char_whitelist={whitelist}'
         try:
@@ -360,105 +360,254 @@ def _black_and_white(crop):
     return cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
 
 
-def _read_single_table(gray, noisy, rows, columns, deadline=None):
-    """Read one detected table's rows using batched cell OCR."""
+def _table_scales(rows):
+    """Choose compact cell upscaling factors bounded to avoid huge images on slow CPUs."""
+    import numpy as np
+    row_heights = [max(1, bottom - top) for top, bottom in rows]
+    median_h = float(np.median(row_heights)) if row_heights else 20.0
+    small_scale = max(1.8, min(4.0, 48.0 / median_h))
+    route_scale = max(1.5, min(3.0, 42.0 / median_h))
+    return small_scale, route_scale
+
+
+def _table_bounds(row, column_lines):
+    top, bottom = _cell_bounds(row, column_lines)
+    return top, bottom, bottom - top > (row[1] - row[0]) * 1.5
+
+
+def _crop_cell(gray, noisy, columns, row, index, scale):
     import cv2
     import numpy as np
 
-    row_heights = [max(1, bottom - top) for top, bottom in rows]
-    median_h = float(np.median(row_heights)) if row_heights else 20.0
-    small_scale = max(2.0, min(4.5, 52.0 / median_h))
-    route_scale = max(2.0, min(3.5, 48.0 / median_h))
+    left, right, col_lines = columns[index]
+    top, bottom, _ = _table_bounds(row, col_lines)
+    pad_y = 1 if (bottom - top) < 22 else 2
+    pad_x = 1 if (right - left) < 28 else 2
+    piece = gray[top + pad_y:bottom - pad_y + 1, left + pad_x:right - pad_x + 1]
+    if not piece.size:
+        raise TableNotFoundError('The table grid could not be read reliably.')
+    if np.median(piece) < 128:
+        piece = cv2.bitwise_not(piece)
+    return _prepare(piece, noisy, scale)
 
-    def bounds(row, index):
-        top, bottom = _cell_bounds(row, columns[index][2])
-        return top, bottom, bottom - top > (row[1] - row[0]) * 1.5
 
-    def crop(row, index, scale=2.0):
-        left, right, _ = columns[index]
-        top, bottom, _ = bounds(row, index)
-        pad_y = 1 if (bottom - top) < 22 else 2
-        pad_x = 1 if (right - left) < 28 else 2
-        piece = gray[top + pad_y:bottom - pad_y + 1, left + pad_x:right - pad_x + 1]
-        if not piece.size:
-            raise TableNotFoundError('The table grid could not be read reliably.')
-        if np.median(piece) < 128:
-            piece = cv2.bitwise_not(piece)
-        return _prepare(piece, noisy, scale)
+def _resolve_table_layouts(gray, noisy, tables, deadline=None):
+    """
+    Identify (roles, body, assumed, small_scale, route_scale) for each table using
+    page-wide batched header OCR instead of spawning per-table Tesseract processes.
+    """
+    specs = []
+    row0_crops = []
+    row0_slices = []
 
-    roles, body, assumed = None, None, False
-    candidate_rows = rows[:2]
-    first_row_texts = []
-    for number, row in enumerate(candidate_rows):
-        header = [text for text, _ in _read_batch(
-            [crop(row, i, route_scale) for i in range(len(columns))], 'eng+tam', 6, deadline=deadline)]
-        if number == 0:
-            first_row_texts = header
-        roles = _column_roles(header)
+    for rows, columns in tables:
+        small_scale, route_scale = _table_scales(rows)
+        start = len(row0_crops)
+        for col_idx in range(len(columns)):
+            row0_crops.append(_crop_cell(gray, noisy, columns, rows[0], col_idx, route_scale))
+        row0_slices.append((start, len(row0_crops)))
+        specs.append({
+            'rows': rows,
+            'columns': columns,
+            'small_scale': small_scale,
+            'route_scale': route_scale,
+            'roles': None,
+            'body': None,
+            'assumed': False,
+        })
+
+    row0_results = _read_batch(row0_crops, 'eng+tam', 6, deadline=deadline)
+    eng_fallback_indices = []
+    eng_crops = []
+    eng_slices = []
+    row1_indices = []
+    row1_crops = []
+    row1_slices = []
+
+    for idx, (spec, (s, e)) in enumerate(zip(specs, row0_slices)):
+        rows, columns = spec['rows'], spec['columns']
+        row0_texts = [text for text, _ in row0_results[s:e]]
+        roles = _column_roles(row0_texts)
         if roles:
-            body = rows[number + 1:]
-            break
-    if roles is None:
+            spec['roles'] = roles
+            spec['body'] = rows[1:]
+            continue
         if len(columns) not in (3, 4):
             raise TableNotFoundError('The bus code, route and time columns could not be identified.')
         offset = len(columns) - 3
-        roles = {'code': offset, 'route': offset + 1, 'time': offset + 2}
-        body, assumed = list(rows), True
-        if body:
-            eng_first = [text for text, _ in _read_batch(
-                [crop(body[0], i, route_scale) for i in range(len(columns))], 'eng', 6, deadline=deadline)]
-            if _looks_like_header_row(first_row_texts, roles) or _looks_like_header_row(eng_first, roles):
-                body = body[1:]
-                assumed = False
-    if not body:
-        return []
+        assumed_roles = {'code': offset, 'route': offset + 1, 'time': offset + 2}
+        spec['roles'] = assumed_roles
 
-    def read_column(index, lang, psm, scale, whitelist=None, black_and_white=False):
-        """Read each distinct cell once; merged cells are shared between rows."""
-        keys = [bounds(row, index)[:2] for row in body]
-        unique = {}
-        for key, row in zip(keys, body):
-            if key not in unique:
-                piece = crop(row, index, scale)
-                unique[key] = _black_and_white(piece) if black_and_white else piece
-        values = dict(zip(unique, _read_batch(list(unique.values()), lang, psm, whitelist, deadline)))
-        return [values[key] for key in keys]
+        if _looks_like_header_row(row0_texts, assumed_roles):
+            spec['body'] = rows[1:]
+            spec['assumed'] = False
+        elif re.search(r'\d', row0_texts[assumed_roles['time']] if assumed_roles['time'] < len(row0_texts) else ''):
+            # Headerless sub-table where row 0 already contains a departure time.
+            spec['body'] = list(rows)
+            spec['assumed'] = True
+        else:
+            # Ambiguous colored header or title row: queue eng row0 + optional row1 check.
+            es = len(eng_crops)
+            eng_crops.extend(row0_crops[s:e])
+            eng_slices.append((es, len(eng_crops)))
+            eng_fallback_indices.append(idx)
+            if len(rows) >= 2:
+                rs = len(row1_crops)
+                for col_idx in range(len(columns)):
+                    row1_crops.append(_crop_cell(gray, noisy, columns, rows[1], col_idx, spec['route_scale']))
+                row1_slices.append((rs, len(row1_crops)))
+                row1_indices.append(idx)
 
-    codes = read_column(roles['code'], 'eng', 7, small_scale, CODE_CHARS)
-    second_codes = read_column(roles['code'], 'eng', 7, min(5.0, small_scale + 0.5), CODE_CHARS)
-    routes = read_column(roles['route'], 'eng+tam', 6, route_scale, black_and_white=False)
-    times = read_column(roles['time'], 'eng', 6, small_scale, TIME_CHARS)
+    if eng_crops:
+        eng_results = _read_batch(eng_crops, 'eng', 6, deadline=deadline)
+        for idx, (s, e) in zip(eng_fallback_indices, eng_slices):
+            spec = specs[idx]
+            eng_texts = [text for text, _ in eng_results[s:e]]
+            roles = _column_roles(eng_texts)
+            if roles:
+                spec['roles'] = roles
+                spec['body'] = spec['rows'][1:]
+                spec['assumed'] = False
+            elif _looks_like_header_row(eng_texts, spec['roles']):
+                spec['body'] = spec['rows'][1:]
+                spec['assumed'] = False
 
-    results = []
-    for row, code, second, route, when in zip(body, codes, second_codes, routes, times):
-        first_code = code[0].replace(' ', '')
-        other_code = second[0].replace(' ', '')
-        if not (first_code or other_code or route[0] or when[0]):
-            continue
-        flags = ['columns_assumed'] if assumed else []
-        if first_code != other_code:
-            flags.append('code_readings_differ')
-        for name, (_, confidence), role in (('code', code, 'code'), ('route', route, 'route'),
-                                            ('time', when, 'time')):
-            if confidence < LOW_CONFIDENCE:
-                flags.append(f'low_confidence_{name}')
-            if bounds(row, roles[role])[2]:
-                flags.append(f'merged_cell_{name}')
-        results.append({'bus_code': first_code or other_code, 'alternative_code': other_code,
-                        'route': route[0], 'time': when[0], 'flags': flags})
-    return results
+    pending_row1 = [(idx, sl) for idx, sl in zip(row1_indices, row1_slices) if specs[idx]['body'] is None]
+    if pending_row1:
+        subset_crops = []
+        subset_slices = []
+        for idx, (s, e) in pending_row1:
+            ns = len(subset_crops)
+            subset_crops.extend(row1_crops[s:e])
+            subset_slices.append((idx, ns, len(subset_crops)))
+        row1_results = _read_batch(subset_crops, 'eng+tam', 6, deadline=deadline)
+        for idx, ns, ne in subset_slices:
+            spec = specs[idx]
+            row1_texts = [text for text, _ in row1_results[ns:ne]]
+            roles = _column_roles(row1_texts)
+            if roles:
+                spec['roles'] = roles
+                spec['body'] = spec['rows'][2:]
+                spec['assumed'] = False
+            else:
+                spec['body'] = list(spec['rows'])
+                spec['assumed'] = True
+
+    for spec in specs:
+        if spec['body'] is None:
+            spec['body'] = list(spec['rows'])
+            spec['assumed'] = True
+
+    return specs
 
 
 def read_timetable(path, deadline=None):
-    """Read all ruled tables on one page image into rows. Raises TimeoutError past the deadline."""
+    """Read all ruled tables on one page image into rows using page-wide batched OCR."""
     gray = load_image(path)
     noisy = _is_noisy(gray)
     tables = find_tables(gray)
-    results = []
-    for rows, columns in tables:
-        results.extend(_read_single_table(gray, noisy, rows, columns, deadline))
-    if not results:
+    specs = _resolve_table_layouts(gray, noisy, tables, deadline=deadline)
+
+    # Deduplicate cells per table and batch across ALL tables on the page:
+    # 1) code (normal + enlarged) in one eng batch
+    # 2) route stops in one eng+tam batch
+    # 3) departure times in one eng batch
+    code_first_crops = []
+    code_second_crops = []
+    code_keys = []
+    route_crops = []
+    route_keys = []
+    time_crops = []
+    time_keys = []
+
+    per_table_keys = []
+    for table_idx, spec in enumerate(specs):
+        body = spec['body']
+        if not body:
+            per_table_keys.append(None)
+            continue
+        columns = spec['columns']
+        roles = spec['roles']
+        small_scale = spec['small_scale']
+        route_scale = spec['route_scale']
+        second_scale = min(4.5, small_scale + 0.5)
+
+        seen_code = set()
+        seen_route = set()
+        seen_time = set()
+        row_refs = []
+
+        for row in body:
+            c_top, c_bot, c_merged = _table_bounds(row, columns[roles['code']][2])
+            r_top, r_bot, r_merged = _table_bounds(row, columns[roles['route']][2])
+            t_top, t_bot, t_merged = _table_bounds(row, columns[roles['time']][2])
+
+            ck = (table_idx, c_top, c_bot)
+            rk = (table_idx, r_top, r_bot)
+            tk = (table_idx, t_top, t_bot)
+
+            if ck not in seen_code:
+                seen_code.add(ck)
+                code_keys.append(ck)
+                code_first_crops.append(_crop_cell(gray, noisy, columns, row, roles['code'], small_scale))
+                code_second_crops.append(_crop_cell(gray, noisy, columns, row, roles['code'], second_scale))
+            if rk not in seen_route:
+                seen_route.add(rk)
+                route_keys.append(rk)
+                route_crops.append(_crop_cell(gray, noisy, columns, row, roles['route'], route_scale))
+            if tk not in seen_time:
+                seen_time.add(tk)
+                time_keys.append(tk)
+                time_crops.append(_crop_cell(gray, noisy, columns, row, roles['time'], small_scale))
+
+            row_refs.append((ck, rk, tk, c_merged, r_merged, t_merged))
+
+        per_table_keys.append((spec['assumed'], row_refs))
+
+    if not any(item for item in per_table_keys if item):
         raise TableNotFoundError('The table has a header but no route rows.')
+
+    n_codes = len(code_keys)
+    code_batch = _read_batch(code_first_crops + code_second_crops, 'eng', 7, CODE_CHARS, deadline)
+    first_values = dict(zip(code_keys, code_batch[:n_codes]))
+    second_values = dict(zip(code_keys, code_batch[n_codes:]))
+    route_values = dict(zip(route_keys, _read_batch(route_crops, 'eng+tam', 6, deadline=deadline)))
+    time_values = dict(zip(time_keys, _read_batch(time_crops, 'eng', 6, TIME_CHARS, deadline)))
+
+    results = []
+    for item in per_table_keys:
+        if not item:
+            continue
+        assumed, row_refs = item
+        for ck, rk, tk, c_merged, r_merged, t_merged in row_refs:
+            code = first_values[ck]
+            second = second_values[ck]
+            route = route_values[rk]
+            when = time_values[tk]
+
+            first_code = code[0].replace(' ', '')
+            other_code = second[0].replace(' ', '')
+            if not (first_code or other_code or route[0] or when[0]):
+                continue
+            flags = ['columns_assumed'] if assumed else []
+            if first_code != other_code:
+                flags.append('code_readings_differ')
+            for name, (_, confidence), is_merged in (
+                ('code', code, c_merged),
+                ('route', route, r_merged),
+                ('time', when, t_merged),
+            ):
+                if confidence < LOW_CONFIDENCE:
+                    flags.append(f'low_confidence_{name}')
+                if is_merged:
+                    flags.append(f'merged_cell_{name}')
+            results.append({
+                'bus_code': first_code or other_code,
+                'alternative_code': other_code,
+                'route': route[0],
+                'time': when[0],
+                'flags': flags,
+            })
     return results
 
 

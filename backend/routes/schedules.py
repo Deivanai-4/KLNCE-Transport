@@ -34,7 +34,7 @@ from ocr.extractor import (
 from ocr.row_parser import parse_rows
 from ocr.table_ocr import TableNotFoundError, read_timetable
 
-MAX_OCR_SECONDS = 90
+MAX_OCR_SECONDS = 75
 ALLOWED_UPLOAD_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.pdf'}
 
 schedules_bp = Blueprint('schedules_bp', __name__, url_prefix='/api/schedules')
