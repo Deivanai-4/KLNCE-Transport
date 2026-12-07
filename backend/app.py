@@ -79,6 +79,17 @@ def create_app(config_class=None):
     )
 
     @app.before_request
+    def log_upload_arrival():
+        # Diagnostic only: shows whether the OCR upload request reaches Flask.
+        # Logs method, path and Content-Length only. Returns None, so the request continues unchanged.
+        from flask import request
+        if request.method == "POST" and request.path == "/api/schedules/upload":
+            app.logger.warning(
+                "UPLOAD ARRIVED method=%s path=%s content_length=%s",
+                request.method, request.path, request.content_length,
+            )
+
+    @app.before_request
     def handle_preflight():
         from flask import request
         if request.method == "OPTIONS":
