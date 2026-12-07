@@ -1,0 +1,48 @@
+diff --git a/backend/routes/schedules.py b/backend/routes/schedules.py
+index 5a51464..c6062f8 100644
+--- a/backend/routes/schedules.py
++++ b/backend/routes/schedules.py
+@@ -109,14 +109,22 @@ def _known_codes_and_stops():
+ 
+ 
+ def _extract_with_tesseract(saved_path, file_type, trip_direction, college, deadline):
++    t0 = time.monotonic()
+     if file_type == 'pdf':
+         rows = []
+         for page_path in iter_pdf_page_images(saved_path, dpi=220):
+             rows += read_timetable(page_path, deadline)
+     else:
+         rows = read_timetable(saved_path, deadline)
++    t1 = time.monotonic()
+     codes, stops = _known_codes_and_stops()
+-    return parse_rows(rows, trip_direction, college, codes, stops)
++    t2 = time.monotonic()
++    parsed = parse_rows(rows, trip_direction, college, codes, stops)
++    t3 = time.monotonic()
++    current_app.logger.info(
++        'OCR timing: read_timetable=%.1fs known_codes_stops=%.1fs parse_rows=%.1fs (rows=%d)',
++        t1 - t0, t2 - t1, t3 - t2, len(rows))
++    return parsed
+ 
+ 
+ @schedules_bp.route('/published', methods=['GET'])
+@@ -426,6 +434,9 @@ def _process_upload(saved_path, file_url, file_type, title, trip_direction,
+         current_app.logger.exception('Unexpected OCR failure during upload')
+         return {'error': f'OCR processing failed: {str(e)}'}, 500
+ 
++    ocr_seconds = time.monotonic() - ocr_started
++    save_started = time.monotonic()
++
+     # Persist draft only after OCR and parsing succeed
+     schedule = ScheduleDocument(
+         title=title,
+@@ -469,6 +480,9 @@ def _process_upload(saved_path, file_url, file_type, title, trip_direction,
+         current_app.logger.exception('Failed saving OCR draft to MongoDB')
+         return {'error': f'Could not save extracted schedule draft: {str(db_err)}'}, 500
+ 
++    current_app.logger.info(
++        'OCR timing: total_ocr=%.1fs save_draft=%.1fs (routes=%d)',
++        ocr_seconds, time.monotonic() - save_started, len(parsed_routes))
+     return {
+         'message': 'File uploaded and timetable data extracted successfully as draft',
+         'schedule': schedule.to_dict(include_routes=True),

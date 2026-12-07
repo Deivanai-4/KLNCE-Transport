@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import '../models/schedule.dart';
@@ -135,6 +136,56 @@ class ScheduleService extends ChangeNotifier {
     return null;
   }
 
+  /// Asks the server every few seconds whether the background OCR job is
+  /// finished. Throws [ApiException] with a readable message on failure.
+  Future<Map<String, dynamic>> _waitForUploadJob(String jobId) async {
+    const pollEvery = Duration(seconds: 3);
+    const giveUpAfter = Duration(minutes: 6);
+    const maxNetworkErrors = 6;
+    final started = DateTime.now();
+    var networkErrors = 0;
+
+    while (DateTime.now().difference(started) < giveUpAfter) {
+      await Future.delayed(pollEvery);
+      Map<String, dynamic>? res;
+      try {
+        res = await ApiService.get(
+          '/schedules/upload/status/$jobId',
+          timeout: const Duration(seconds: 20),
+        );
+        networkErrors = 0;
+      } on ApiException catch (e) {
+        // 401/403/404 will not fix themselves (404 = server restarted).
+        if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) {
+          rethrow;
+        }
+        networkErrors++;
+      } catch (_) {
+        networkErrors++;
+      }
+
+      if (res == null) {
+        // A short network drop or a slow server: try again a few times.
+        if (networkErrors >= maxNetworkErrors) {
+          throw ApiException(0,
+              'Lost connection while reading the timetable. Check your internet and upload again.');
+        }
+        continue;
+      }
+
+      final status = res['status'];
+      if (status == 'done') return res;
+      if (status == 'failed') {
+        throw ApiException(
+            (res['http_status'] as int?) ?? 500,
+            (res['error'] as String?) ?? 'Upload failed. Please try again.');
+      }
+      // status == 'running': keep waiting
+    }
+    throw ApiException(408,
+        'Reading the timetable is taking too long. Please try a clearer image or use Manual Entry.');
+  }
+
   Future<Schedule?> uploadAndExtractSchedule({
     required String title,
     required String tripDirection,
@@ -164,6 +215,7 @@ class ScheduleService extends ChangeNotifier {
             'effective_date': effectiveDate,
             'file_base64': b64,
             'filename': fileName ?? 'schedule.png',
+            'async': true,
           },
           timeout: const Duration(seconds: 120),
           retryColdStart: false,
@@ -177,6 +229,7 @@ class ScheduleService extends ChangeNotifier {
             'trip_direction': tripDirection,
             'college': college,
             'effective_date': effectiveDate,
+            'async': 'true',
           },
           fileParamName: 'file',
           filePath: filePath,
@@ -186,9 +239,15 @@ class ScheduleService extends ChangeNotifier {
         );
       }
 
-      if (res['schedule'] != null) {
+      // New servers answer 202 with a job id and read the timetable in the
+      // background; older servers answer with the finished schedule.
+      final jobId = res['job_id'];
+      final Map<String, dynamic> result =
+          jobId is String ? await _waitForUploadJob(jobId) : res;
+
+      if (result['schedule'] != null) {
         final draft =
-            Schedule.fromJson(res['schedule'] as Map<String, dynamic>);
+            Schedule.fromJson(result['schedule'] as Map<String, dynamic>);
         _isLoading = false;
         notifyListeners();
         return draft;

@@ -7,6 +7,9 @@ import gc
 import os
 import time
 import base64
+import threading
+import uuid
+from contextlib import ExitStack
 from datetime import datetime, date
 from flask import Blueprint, request, jsonify, send_from_directory, current_app
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
@@ -106,14 +109,22 @@ def _known_codes_and_stops():
 
 
 def _extract_with_tesseract(saved_path, file_type, trip_direction, college, deadline):
+    t0 = time.monotonic()
     if file_type == 'pdf':
         rows = []
         for page_path in iter_pdf_page_images(saved_path, dpi=220):
             rows += read_timetable(page_path, deadline)
     else:
         rows = read_timetable(saved_path, deadline)
+    t1 = time.monotonic()
     codes, stops = _known_codes_and_stops()
-    return parse_rows(rows, trip_direction, college, codes, stops)
+    t2 = time.monotonic()
+    parsed = parse_rows(rows, trip_direction, college, codes, stops)
+    t3 = time.monotonic()
+    current_app.logger.info(
+        'OCR timing: read_timetable=%.1fs known_codes_stops=%.1fs parse_rows=%.1fs (rows=%d)',
+        t1 - t0, t2 - t1, t3 - t2, len(rows))
+    return parsed
 
 
 @schedules_bp.route('/published', methods=['GET'])
@@ -372,6 +383,179 @@ def create_manual_schedule():
     }), 201
 
 
+_UPLOAD_JOBS = {}
+_UPLOAD_JOBS_LOCK = threading.Lock()
+_JOB_KEEP_SECONDS = 30 * 60
+_JOB_MAX_STORED = 50
+
+
+def _process_upload(saved_path, file_url, file_type, title, trip_direction,
+                    college, effective_date_val, admin_id):
+    """
+    Run OCR and save the draft. Returns (body_dict, http_status).
+    Deletes the saved file on every failure. Used by both the normal
+    request and the background job, so the rules are identical.
+    """
+    def _cleanup_saved_file():
+        if saved_path and os.path.exists(saved_path):
+            try:
+                os.remove(saved_path)
+            except OSError:
+                pass
+
+    ocr_started = time.monotonic()
+    try:
+        parsed_routes = _extract_with_tesseract(
+            saved_path, file_type, trip_direction, college,
+            ocr_started + MAX_OCR_SECONDS,
+        )
+        if not parsed_routes:
+            _cleanup_saved_file()
+            return {
+                'error': 'Text was detected, but no valid bus routes could be parsed. Please try a clearer image or use Manual Entry.'
+            }, 422
+    except TableNotFoundError as e:
+        _cleanup_saved_file()
+        return {'error': f'{e} Please use a flat, clear scan or Manual Entry.'}, 422
+    except PdfPageLimitError as e:
+        _cleanup_saved_file()
+        return {'error': str(e)}, 400
+    except TimeoutError as e:
+        _cleanup_saved_file()
+        return {'error': str(e)}, 504
+    except OcrEngineUnavailableError as e:
+        _cleanup_saved_file()
+        return {'error': str(e)}, 503
+    except RuntimeError as e:
+        _cleanup_saved_file()
+        return {'error': str(e)}, 503
+    except Exception as e:
+        _cleanup_saved_file()
+        current_app.logger.exception('Unexpected OCR failure during upload')
+        return {'error': f'OCR processing failed: {str(e)}'}, 500
+
+    ocr_seconds = time.monotonic() - ocr_started
+    save_started = time.monotonic()
+
+    # Persist draft only after OCR and parsing succeed
+    schedule = ScheduleDocument(
+        title=title,
+        file_url=file_url,
+        file_type=file_type,
+        trip_direction=trip_direction,
+        college=college,
+        effective_date=effective_date_val,
+        status='draft',
+        created_by=admin_id,
+    )
+    try:
+        schedule.save()
+        for idx, r_data in enumerate(parsed_routes):
+            b_route = BusRoute(
+                schedule_id=schedule.id,
+                bus_code=r_data['bus_code'],
+                route_display_name=r_data['route_display_name'],
+                departure_time=r_data['departure_time'],
+                college=r_data.get('college', 'engineering'),
+                display_order=idx + 1,
+            )
+            b_route.save()
+            if r_data.get('review_flags'):
+                get_db()['bus_routes'].update_one(
+                    {'_id': b_route.id}, {'$set': {'review_flags': r_data['review_flags']}}
+                )
+            for s_idx, stop_name in enumerate(r_data.get('stops', [])):
+                RouteStop(
+                    bus_route_id=b_route.id,
+                    stop_order=s_idx + 1,
+                    stop_name_en=stop_name,
+                    stop_name_ta=stop_name,
+                ).save()
+    except Exception as db_err:
+        try:
+            schedule.delete()
+        except Exception:
+            pass
+        _cleanup_saved_file()
+        current_app.logger.exception('Failed saving OCR draft to MongoDB')
+        return {'error': f'Could not save extracted schedule draft: {str(db_err)}'}, 500
+
+    current_app.logger.info(
+        'OCR timing: total_ocr=%.1fs save_draft=%.1fs (routes=%d)',
+        ocr_seconds, time.monotonic() - save_started, len(parsed_routes))
+    return {
+        'message': 'File uploaded and timetable data extracted successfully as draft',
+        'schedule': schedule.to_dict(include_routes=True),
+    }, 201
+
+
+def _purge_old_jobs():
+    """Drop finished jobs that are old. Caller must hold the lock."""
+    now = time.monotonic()
+    for jid in [j for j, v in _UPLOAD_JOBS.items()
+                if v['status'] != 'running' and now - v['finished'] > _JOB_KEEP_SECONDS]:
+        del _UPLOAD_JOBS[jid]
+    while len(_UPLOAD_JOBS) > _JOB_MAX_STORED:
+        finished = [j for j, v in _UPLOAD_JOBS.items() if v['status'] != 'running']
+        if not finished:
+            break
+        del _UPLOAD_JOBS[min(finished, key=lambda j: _UPLOAD_JOBS[j]['finished'])]
+
+
+def _start_upload_job(slot_holder, admin_id, job_args):
+    """Start OCR in a background thread. slot_holder is closed when the job ends."""
+    app = current_app._get_current_object()
+    job_id = uuid.uuid4().hex
+    with _UPLOAD_JOBS_LOCK:
+        _purge_old_jobs()
+        _UPLOAD_JOBS[job_id] = {
+            'status': 'running', 'admin_id': admin_id,
+            'started': time.monotonic(), 'finished': None,
+            'body': None, 'http_status': None,
+        }
+
+    def _worker():
+        try:
+            with app.app_context():
+                body, status = _process_upload(**job_args)
+        except Exception as e:  # never leave a job stuck on "running"
+            body, status = {'error': f'OCR processing failed: {e}'}, 500
+        finally:
+            slot_holder.close()
+            gc.collect()
+        with _UPLOAD_JOBS_LOCK:
+            job = _UPLOAD_JOBS[job_id]
+            job['body'], job['http_status'] = body, status
+            job['status'] = 'done' if status == 201 else 'failed'
+            job['finished'] = time.monotonic()
+
+    threading.Thread(target=_worker, name=f'ocr-job-{job_id[:8]}', daemon=True).start()
+    return job_id
+
+
+@schedules_bp.route('/upload/status/<job_id>', methods=['GET'])
+@admin_required
+def upload_job_status(job_id: str):
+    """Poll a background OCR job started with async=true."""
+    admin_id = get_authenticated_user().id
+    with _UPLOAD_JOBS_LOCK:
+        job = _UPLOAD_JOBS.get(job_id)
+        if not job or job['admin_id'] != admin_id:
+            return jsonify({
+                'status': 'unknown',
+                'error': 'This upload was not found. The server may have restarted. Please upload the file again.',
+            }), 404
+        if job['status'] == 'running':
+            return jsonify({
+                'status': 'running',
+                'elapsed_seconds': int(time.monotonic() - job['started']),
+            }), 200
+        body, http_status, state = job['body'], job['http_status'], job['status']
+    if state == 'done':
+        return jsonify({'status': 'done', **body}), 200
+    return jsonify({'status': 'failed', 'http_status': http_status, 'error': body.get('error', 'Upload failed.')}), 200
+
+
 @schedules_bp.route('/upload', methods=['POST'])
 @admin_required
 def upload_and_extract_schedule():
@@ -392,7 +576,9 @@ def upload_and_extract_schedule():
                 pass
 
     try:
-        with ocr_execution_slot():
+        with ExitStack() as slot_stack:
+            slot_stack.enter_context(ocr_execution_slot())
+            want_async = False
             if request.is_json:
                 data = request.get_json(silent=True) or {}
                 file_base64 = data.get('file_base64')
@@ -401,6 +587,7 @@ def upload_and_extract_schedule():
                 trip_direction = data.get('trip_direction', 'incoming')
                 college = data.get('college', 'both')
                 effective_date_str = data.get('effective_date')
+                want_async = bool(data.get('async'))
 
                 if not file_base64 or not isinstance(file_base64, str):
                     return jsonify({'error': 'No file content provided in request'}), 400
@@ -437,6 +624,7 @@ def upload_and_extract_schedule():
                 trip_direction = request.form.get('trip_direction', 'incoming')
                 college = request.form.get('college', 'both')
                 effective_date_str = request.form.get('effective_date')
+                want_async = str(request.form.get('async', '')).lower() in ('1', 'true', 'yes')
                 saved_path, file_url = save_uploaded_file(file, original_filename)
                 if os.path.getsize(saved_path) <= 0:
                     _cleanup_saved_file()
@@ -457,88 +645,24 @@ def upload_and_extract_schedule():
             file_type = 'pdf' if ext == '.pdf' else 'image'
             admin_id = get_authenticated_user().id
 
-            ocr_started = time.monotonic()
-            try:
-                parsed_routes = _extract_with_tesseract(
-                    saved_path, file_type, trip_direction, college,
-                    ocr_started + MAX_OCR_SECONDS,
-                )
-
-                if not parsed_routes:
-                    _cleanup_saved_file()
-                    return jsonify({
-                        'error': 'Text was detected, but no valid bus routes could be parsed. Please try a clearer image or use Manual Entry.'
-                    }), 422
-
-            except TableNotFoundError as e:
-                _cleanup_saved_file()
-                return jsonify({'error': f'{e} Please use a flat, clear scan or Manual Entry.'}), 422
-            except PdfPageLimitError as e:
-                _cleanup_saved_file()
-                return jsonify({'error': str(e)}), 400
-            except TimeoutError as e:
-                _cleanup_saved_file()
-                return jsonify({'error': str(e)}), 504
-            except OcrEngineUnavailableError as e:
-                _cleanup_saved_file()
-                return jsonify({'error': str(e)}), 503
-            except RuntimeError as e:
-                _cleanup_saved_file()
-                return jsonify({'error': str(e)}), 503
-            except Exception as e:
-                _cleanup_saved_file()
-                current_app.logger.exception('Unexpected OCR failure during upload')
-                return jsonify({'error': f'OCR processing failed: {str(e)}'}), 500
-
-            # Persist draft only after OCR and parsing succeed
-            schedule = ScheduleDocument(
-                title=title,
-                file_url=file_url,
-                file_type=file_type,
-                trip_direction=trip_direction,
-                college=college,
-                effective_date=effective_date_val,
-                status='draft',
-                created_by=admin_id,
+            job_args = dict(
+                saved_path=saved_path, file_url=file_url, file_type=file_type,
+                title=title, trip_direction=trip_direction, college=college,
+                effective_date_val=effective_date_val, admin_id=admin_id,
             )
-            try:
-                schedule.save()
-                for idx, r_data in enumerate(parsed_routes):
-                    b_route = BusRoute(
-                        schedule_id=schedule.id,
-                        bus_code=r_data['bus_code'],
-                        route_display_name=r_data['route_display_name'],
-                        departure_time=r_data['departure_time'],
-                        college=r_data.get('college', 'engineering'),
-                        display_order=idx + 1,
-                    )
-                    b_route.save()
-                    if r_data.get('review_flags'):
-                        get_db()['bus_routes'].update_one(
-                            {'_id': b_route.id}, {'$set': {'review_flags': r_data['review_flags']}}
-                        )
 
-                    for s_idx, stop_name in enumerate(r_data.get('stops', [])):
-                        r_stop = RouteStop(
-                            bus_route_id=b_route.id,
-                            stop_order=s_idx + 1,
-                            stop_name_en=stop_name,
-                            stop_name_ta=stop_name,
-                        )
-                        r_stop.save()
-            except Exception as db_err:
-                try:
-                    schedule.delete()
-                except Exception:
-                    pass
-                _cleanup_saved_file()
-                current_app.logger.exception('Failed saving OCR draft to MongoDB')
-                return jsonify({'error': f'Could not save extracted schedule draft: {str(db_err)}'}), 500
+            if want_async:
+                # The OCR slot and the saved file now belong to the background job.
+                job_id = _start_upload_job(slot_stack.pop_all(), admin_id, job_args)
+                saved_path = None
+                return jsonify({
+                    'job_id': job_id,
+                    'status': 'running',
+                    'message': 'File received. Reading the timetable in the background.',
+                }), 202
 
-            return jsonify({
-                'message': 'File uploaded and timetable data extracted successfully as draft',
-                'schedule': schedule.to_dict(include_routes=True),
-            }), 201
+            body, status = _process_upload(**job_args)
+            return jsonify(body), status
 
     except OcrConcurrencyBusyError as busy_err:
         return jsonify({'error': str(busy_err)}), 503
