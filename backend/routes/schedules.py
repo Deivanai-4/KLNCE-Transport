@@ -379,6 +379,11 @@ def upload_and_extract_schedule():
     Step 1 & 2 of the OCR Workflow:
     Admin uploads image (JPG, PNG) or PDF. Text extracted via OCR and saved as draft in MongoDB.
     """
+    current_app.logger.info(
+    "UPLOAD FUNCTION ENTERED content_length=%s is_json=%s",
+    request.content_length,
+    request.is_json,
+    )
     saved_path = None
     file_url = None
     original_filename = "schedule.png"
@@ -413,6 +418,10 @@ def upload_and_extract_schedule():
                     if ',' in file_base64:
                         file_base64 = file_base64.split(',', 1)[1]
                     raw_bytes = base64.b64decode(file_base64, validate=False)
+                    current_app.logger.info(
+                    "UPLOAD BASE64 DECODED bytes=%s",
+                    len(raw_bytes),
+)
                 except Exception as e:
                     return jsonify({'error': f'Failed to decode uploaded file: {str(e)}'}), 400
 
@@ -422,6 +431,11 @@ def upload_and_extract_schedule():
                     return jsonify({'error': 'Uploaded file exceeds the 10 MB limit.'}), 413
 
                 saved_path, file_url = save_uploaded_bytes(raw_bytes, original_filename)
+                current_app.logger.info(
+                "UPLOAD FILE SAVED path=%s size=%s",
+                saved_path,
+                os.path.getsize(saved_path),
+            )
                 del raw_bytes, file_base64, data
 
             elif 'file' in request.files:
@@ -458,12 +472,21 @@ def upload_and_extract_schedule():
             admin_id = get_authenticated_user().id
 
             ocr_started = time.monotonic()
+            current_app.logger.info(
+            "OCR STARTED file_type=%s budget_seconds=%s",
+            file_type,
+            MAX_OCR_SECONDS,
+)
             try:
                 parsed_routes = _extract_with_tesseract(
                     saved_path, file_type, trip_direction, college,
                     ocr_started + MAX_OCR_SECONDS,
                 )
-
+                current_app.logger.info(
+                "OCR COMPLETED elapsed_seconds=%.2f routes_found=%s",
+                time.monotonic() - ocr_started,
+                len(parsed_routes),
+                )
                 if not parsed_routes:
                     _cleanup_saved_file()
                     return jsonify({

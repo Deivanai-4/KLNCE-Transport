@@ -53,11 +53,14 @@ def jwt_auth_required(fn):
             return jsonify({'error': 'No transport account for this token'}), 403
         if not user.is_active:
             return jsonify({'error': 'Account is deactivated. Contact transport admin.'}), 403
-
         g.current_user = user
+        current_app.logger.info(
+            "AUTH SUCCESS user_id=%s role=%s",
+            user.id,
+            user.role,
+        )
         return fn(*args, **kwargs)
     return wrapper
-
 
 def get_authenticated_user() -> User:
     user = getattr(g, 'current_user', None)
