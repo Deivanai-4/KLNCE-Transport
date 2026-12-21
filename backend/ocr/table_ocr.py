@@ -148,17 +148,15 @@ def _extract_table_grid(horizontal, vertical, box):
     return rows, columns
 
 
-def find_tables(gray):
+def _find_tables_from_binary(binary, allow_projection=False):
     """
-    Detect all ruled timetable grids on a page in top-to-bottom order.
-    Returns a list of (rows, columns), filtering out outer page frames/double borders.
+    Extract ruled timetable grids from a binary inverse mask.
+    Supports missing outer borders and optional projection-based fallback.
     """
     import cv2
+    import numpy as np
 
-    height, width = gray.shape
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 4
-    )
+    height, width = binary.shape
     horizontal = cv2.morphologyEx(
         binary, cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_RECT, (max(14, width // 45), 1)),
@@ -172,40 +170,45 @@ def find_tables(gray):
         cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
     )
     contours, _ = cv2.findContours(grid, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        raise TableNotFoundError('No ruled table was found.')
-
-    raw = [cv2.boundingRect(c) for c in contours]
-    raw = [(x, y, bw, bh) for (x, y, bw, bh) in raw if bw >= width * 0.25 and bh >= 30]
-    raw.sort(key=lambda b: (b[1], b[0]))
-
-    merged = []
-    for x, y, bw, bh in raw:
-        placed = False
-        for idx, (mx, my, mw, mh) in enumerate(merged):
-            ov_y = min(y + bh, my + mh) - max(y, my)
-            gap_x = max(x, mx) - min(x + bw, mx + mw)
-            if (
-                ov_y >= 0.7 * min(bh, mh)
-                and abs(bh - mh) <= max(12, 0.2 * max(bh, mh))
-                and gap_x <= max(30, width * 0.08)
-            ):
-                nx, ny = min(x, mx), min(y, my)
-                nx2, ny2 = max(x + bw, mx + mw), max(y + bh, my + mh)
-                merged[idx] = (nx, ny, nx2 - nx, ny2 - ny)
-                placed = True
-                break
-        if not placed:
-            merged.append((x, y, bw, bh))
-
     candidates = []
-    for box in merged:
-        grid_info = _extract_table_grid(horizontal, vertical, box)
+
+    if contours:
+        raw = [cv2.boundingRect(c) for c in contours]
+        raw = [(x, y, bw, bh) for (x, y, bw, bh) in raw if bw >= width * 0.25 and bh >= 30]
+        raw.sort(key=lambda b: (b[1], b[0]))
+
+        merged = []
+        for x, y, bw, bh in raw:
+            placed = False
+            for idx, (mx, my, mw, mh) in enumerate(merged):
+                ov_y = min(y + bh, my + mh) - max(y, my)
+                gap_x = max(x, mx) - min(x + bw, mx + mw)
+                if (
+                    ov_y >= 0.7 * min(bh, mh)
+                    and abs(bh - mh) <= max(12, 0.2 * max(bh, mh))
+                    and gap_x <= max(30, width * 0.08)
+                ):
+                    nx, ny = min(x, mx), min(y, my)
+                    nx2, ny2 = max(x + bw, mx + mw), max(y + bh, my + mh)
+                    merged[idx] = (nx, ny, nx2 - nx, ny2 - ny)
+                    placed = True
+                    break
+            if not placed:
+                merged.append((x, y, bw, bh))
+
+        for box in merged:
+            grid_info = _extract_table_grid(horizontal, vertical, box)
+            if grid_info is not None:
+                candidates.append((box, grid_info))
+
+    # Projection fallback: handles tables with broken corners or missing outer borders
+    if not candidates and allow_projection:
+        grid_info = _extract_table_by_projection(horizontal, vertical)
         if grid_info is not None:
-            candidates.append((box, grid_info))
+            candidates.append(((0, 0, width, height), grid_info))
 
     if not candidates:
-        raise TableNotFoundError('No table with at least three columns was found.')
+        return []
 
     tables = []
     for i, (b1, grid_info) in enumerate(candidates):
@@ -224,6 +227,81 @@ def find_tables(gray):
 
     tables.sort(key=lambda item: item[0][1])
     return [grid_info for _, grid_info in tables]
+
+
+def _extract_table_by_projection(horizontal, vertical):
+    """
+    Detect a ruled table using horizontal/vertical line projections without requiring
+    closed contours or intact outer side borders.
+    """
+    import numpy as np
+
+    height, width = horizontal.shape
+    row_cov = np.mean(horizontal > 0, axis=1)
+    row_hits = np.where(row_cov >= 0.30)[0]
+    row_lines = _group_positions(row_hits, max_gap=4)
+    clean_rows = []
+    for pos in row_lines:
+        if not clean_rows or pos - clean_rows[-1] > 8:
+            clean_rows.append(pos)
+    if len(clean_rows) < 3:
+        return None
+
+    y_top, y_bot = clean_rows[0], clean_rows[-1]
+    span_h = max(1, y_bot - y_top)
+    sub_v = vertical[y_top:y_bot, :]
+    col_cov = np.mean(sub_v > 0, axis=0)
+    col_hits = np.where(col_cov >= 0.25)[0]
+    xs = _group_positions(col_hits, max_gap=5)
+
+    # Infer missing outer left/right edges if internal dividers are present
+    if len(xs) >= 2:
+        if xs[0] > width * 0.08:
+            xs = [max(0, int(width * 0.01))] + xs
+        if xs[-1] < width * 0.92:
+            xs = xs + [min(width - 1, int(width * 0.99))]
+
+    col_pairs = [(left, right) for left, right in zip(xs, xs[1:]) if right - left > 18]
+    if len(col_pairs) < 3:
+        return None
+
+    columns = []
+    for left, right in col_pairs:
+        pad = 2 if right - left < 30 else 3
+        span = max(1, (right - pad) - (left + pad))
+        col_slice = horizontal[y_top:y_bot + 1, left + pad:right - pad]
+        col_lines = []
+        for idx, line_y in enumerate(clean_rows):
+            if idx == 0 or idx == len(clean_rows) - 1:
+                col_lines.append(line_y)
+                continue
+            rel = line_y - y_top
+            lo = max(0, rel - 3)
+            hi = min(col_slice.shape[0], rel + 4)
+            if (col_slice[lo:hi, :] > 0).any(axis=0).sum() >= span * 0.25:
+                col_lines.append(line_y)
+        columns.append((left, right, col_lines))
+
+    rows = [(top, bottom) for top, bottom in zip(clean_rows, clean_rows[1:]) if bottom - top > 8]
+    if not rows:
+        return None
+    return rows, columns
+
+
+def find_tables(gray):
+    """
+    Detect all ruled timetable grids on a page in top-to-bottom order.
+    Returns a list of (rows, columns), filtering out outer page frames/double borders.
+    """
+    import cv2
+
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 4
+    )
+    tables = _find_tables_from_binary(binary, allow_projection=False)
+    if not tables:
+        raise TableNotFoundError('No table with at least three columns was found.')
+    return tables
 
 
 def find_cells(gray):
@@ -501,11 +579,202 @@ def _resolve_table_layouts(gray, noisy, tables, deadline=None):
     return specs
 
 
-def read_timetable(path, deadline=None):
-    """Read all ruled tables on one page image into rows using page-wide batched OCR."""
-    gray = load_image(path)
-    noisy = _is_noisy(gray)
-    tables = find_tables(gray)
+_SPATIAL_TIME_RE = re.compile(
+    r'(?<!\d)(\d{1,2}\s*[.:]\s*\d{2}\s*(?:[ap]\.?\s*m\.?)?|\d{3,4}\s*[ap]\.?\s*m\.?)(?!\d)',
+    re.IGNORECASE,
+)
+_BUS_CODE_TOKEN_RE = re.compile(r'^[A-Z]{1,3}\d{0,3}$|^\d{1,3}[A-Z]{1,2}$', re.IGNORECASE)
+_PURE_SERIAL_RE = re.compile(r'^\d{1,2}\.?$')
+_NOISE_LINE_RE = re.compile(r'https?://|www\.|\.com\b|@|\bpage\s+\d', re.IGNORECASE)
+
+
+def _extract_via_spatial_ocr(gray, deadline=None):
+    """
+    Fallback for borderless, photographed, or irregular timetables where ruled-line
+    table detection fails. Runs full-page Tesseract image_to_data (eng+tam), groups
+    words into visual rows by vertical alignment, and reconstructs (bus_code, route,
+    time) without inventing missing fields.
+    """
+    import numpy as np
+
+    try:
+        import pytesseract
+    except ImportError as exc:
+        raise OcrEngineUnavailableError(UNAVAILABLE) from exc
+
+    if getattr(pytesseract.pytesseract, 'tesseract_cmd', 'tesseract') in ('', 'tesseract'):
+        cmd = resolve_tesseract_cmd()
+        if cmd:
+            pytesseract.pytesseract.tesseract_cmd = cmd
+
+    timeout = BATCH_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError('Tesseract OCR exceeded server processing time budget.')
+
+    data = None
+    for psm in (6, 4):
+        if deadline is not None:
+            timeout = min(BATCH_TIMEOUT_SECONDS, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError('Tesseract OCR exceeded server processing time budget.')
+        try:
+            data = pytesseract.image_to_data(
+                gray,
+                lang='eng+tam',
+                config=f'--psm {psm}',
+                timeout=timeout,
+                output_type=pytesseract.Output.DICT,
+            )
+        except RuntimeError as exc:
+            if 'timeout' in str(exc).lower():
+                raise TimeoutError('Tesseract OCR exceeded server processing time budget.') from exc
+            logger.exception('Tesseract spatial OCR failed (psm=%s)', psm)
+            raise OcrEngineUnavailableError(UNAVAILABLE) from exc
+        except OSError as exc:
+            logger.exception('Tesseract could not be started')
+            raise OcrEngineUnavailableError(UNAVAILABLE) from exc
+
+        tokens_found = sum(1 for t in data.get('text', []) if str(t).strip())
+        if tokens_found >= 6:
+            break
+
+    words = []
+    for i in range(len(data.get('text', []))):
+        raw_text = clean_text(str(data['text'][i]))
+        if not raw_text:
+            continue
+        conf = float(data['conf'][i])
+        if conf < 0:
+            continue
+        left = int(data['left'][i])
+        top = int(data['top'][i])
+        w = int(data['width'][i])
+        h = int(data['height'][i])
+        if h <= 0 or w <= 0:
+            continue
+        words.append({
+            'text': raw_text,
+            'conf': conf,
+            'left': left,
+            'right': left + w,
+            'top': top,
+            'bottom': top + h,
+            'yc': top + h / 2.0,
+            'h': h,
+        })
+
+    if not words:
+        return []
+
+    median_h = max(8.0, float(np.median([w['h'] for w in words])))
+    row_tol = median_h * 0.65
+
+    # Cluster words into visual rows sorted top-to-bottom, then left-to-right
+    words.sort(key=lambda w: (w['yc'], w['left']))
+    visual_rows = []
+    for word in words:
+        placed = False
+        for row in reversed(visual_rows):
+            row_yc = float(np.mean([w['yc'] for w in row]))
+            if abs(word['yc'] - row_yc) <= row_tol:
+                row.append(word)
+                placed = True
+                break
+        if not placed:
+            visual_rows.append([word])
+
+    visual_rows.sort(key=lambda r: float(np.mean([w['yc'] for w in r])))
+    results = []
+
+    for row in visual_rows:
+        row.sort(key=lambda w: w['left'])
+        line_text = clean_text(' '.join(w['text'] for w in row))
+        if not line_text or len(line_text) < 4:
+            continue
+        if _NOISE_LINE_RE.search(line_text):
+            continue
+        if _HEADER_BANNER_RE.search(line_text):
+            continue
+
+        # Skip pure column-header lines (e.g. "No Bus Route Time")
+        lower_line = line_text.lower()
+        header_hits = sum(
+            1 for rx in (_HEADER_CODE_RE, _HEADER_ROUTE_RE, _HEADER_TIME_RE)
+            if rx.search(lower_line)
+        )
+        if header_hits >= 2 and not _SPATIAL_TIME_RE.search(line_text):
+            continue
+
+        # Find time token (prefer trailing match, never invent one)
+        time_text = ''
+        time_conf = 0.0
+        time_word_indices = set()
+        time_matches = list(_SPATIAL_TIME_RE.finditer(line_text))
+        if time_matches:
+            match = time_matches[-1]
+            time_text = re.sub(r'\s+', '', match.group(1))
+            # Estimate confidence from words overlapping the matched time text
+            match_clean = time_text.lower()
+            matched_confs = []
+            for idx, w in enumerate(row):
+                wt = w['text'].lower().replace(' ', '')
+                if wt and (wt in match_clean or match_clean in wt):
+                    matched_confs.append(w['conf'])
+                    time_word_indices.add(idx)
+            time_conf = min(matched_confs) if matched_confs else 50.0
+
+        remaining = [w for idx, w in enumerate(row) if idx not in time_word_indices]
+        # Strip leading serial number if present (e.g. "1 K1 Thirunagar...")
+        if len(remaining) >= 3 and _PURE_SERIAL_RE.match(remaining[0]['text']):
+            remaining = remaining[1:]
+
+        bus_code = ''
+        code_conf = 0.0
+        if len(remaining) >= 2 and _BUS_CODE_TOKEN_RE.match(remaining[0]['text']):
+            candidate = remaining[0]['text'].upper()
+            # Avoid consuming plain short words like "TO", "IN", "ON", "AT", "NO"
+            if candidate not in {'TO', 'IN', 'ON', 'AT', 'NO', 'OF', 'BY', 'AM', 'PM', 'SL', 'SR'}:
+                bus_code = candidate
+                code_conf = remaining[0]['conf']
+                remaining = remaining[1:]
+
+        route_text = clean_text(' '.join(w['text'] for w in remaining))
+        # Remove stray matched time string if it remained inside route_text
+        if time_text and time_matches:
+            route_text = clean_text(route_text.replace(time_matches[-1].group(1), ''))
+        route_conf = min((w['conf'] for w in remaining), default=0.0)
+
+        # Keep only plausible timetable rows (must have at least a route with stops OR code+time)
+        if not route_text and not (bus_code and time_text):
+            continue
+        if not time_text and not bus_code:
+            continue
+        if not time_text and (',' not in route_text and len(route_text.split()) < 2):
+            continue
+
+        flags = ['spatial_ocr_fallback']
+        if not bus_code or code_conf < LOW_CONFIDENCE:
+            flags.append('low_confidence_code')
+        if not route_text or route_conf < LOW_CONFIDENCE:
+            flags.append('low_confidence_route')
+        if not time_text or time_conf < LOW_CONFIDENCE:
+            flags.append('low_confidence_time')
+
+        results.append({
+            'bus_code': bus_code,
+            'alternative_code': '',
+            'route': route_text,
+            'time': time_text,
+            'flags': flags,
+        })
+
+    return results
+
+
+def _read_tables(gray, noisy, tables, deadline=None):
+    """Run page-wide batched OCR across all detected ruled tables."""
     specs = _resolve_table_layouts(gray, noisy, tables, deadline=deadline)
 
     # Deduplicate cells per table and batch across ALL tables on the page:
@@ -609,6 +878,87 @@ def read_timetable(path, deadline=None):
                 'flags': flags,
             })
     return results
+
+
+def read_timetable(path, deadline=None):
+    """
+    Read all timetable entries on one page image using a multi-strategy pipeline:
+      1. Standard ruled-table detection + page-wide batched cell OCR
+      2. Enhanced preprocessing (upscale, shadow removal, CLAHE) + relaxed/projection grid OCR
+      3. Borderless spatial-coordinate Tesseract OCR (with optional OSD orientation check)
+    Raises TableNotFoundError only if all strategies find no usable timetable rows.
+    """
+    from ocr.preprocessor import (
+        build_table_binary_variants,
+        correct_orientation,
+        enhance_for_ocr,
+    )
+
+    gray = load_image(path)
+    noisy = _is_noisy(gray)
+
+    # Strategy 1: Standard ruled-grid detection (fast path)
+    try:
+        tables = find_tables(gray)
+        results = _read_tables(gray, noisy, tables, deadline=deadline)
+        if results:
+            logger.info('OCR strategy succeeded: ruled_grid (tables=%d, rows=%d)', len(tables), len(results))
+            return results
+    except TableNotFoundError as exc:
+        logger.info('OCR strategy failed: ruled_grid (%s)', exc)
+
+    # Strategy 2: Enhanced preprocessing + relaxed contour / projection grid detection
+    enhanced = enhance_for_ocr(gray)
+    enhanced_noisy = _is_noisy(enhanced)
+    for variant_name, binary in build_table_binary_variants(enhanced):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('Tesseract OCR exceeded server processing time budget.')
+        try:
+            tables = _find_tables_from_binary(binary, allow_projection=True)
+            if not tables:
+                logger.info('OCR strategy failed: enhanced_grid/%s (no grid detected)', variant_name)
+                continue
+            results = _read_tables(enhanced, enhanced_noisy, tables, deadline=deadline)
+            if results:
+                logger.info(
+                    'OCR strategy succeeded: enhanced_grid/%s (tables=%d, rows=%d)',
+                    variant_name, len(tables), len(results),
+                )
+                return results
+        except TableNotFoundError as exc:
+            logger.info('OCR strategy failed: enhanced_grid/%s (%s)', variant_name, exc)
+
+    # Strategy 3: Borderless / spatial-coordinate OCR extraction
+    try:
+        results = _extract_via_spatial_ocr(enhanced, deadline=deadline)
+        if results:
+            logger.info('OCR strategy succeeded: spatial_ocr (rows=%d)', len(results))
+            return results
+        logger.info('OCR strategy failed: spatial_ocr (0 plausible timetable rows)')
+    except (TimeoutError, OcrEngineUnavailableError):
+        raise
+
+    # Strategy 3b: Orientation check (90/180/270 deg) for photos without EXIF metadata
+    if deadline is None or deadline - time.monotonic() > 6:
+        rotated, degrees = correct_orientation(enhanced, timeout=min(8.0, (deadline - time.monotonic()) if deadline else 8.0))
+        if degrees != 0:
+            logger.info('OCR orientation corrected by %d degrees; retrying extraction', degrees)
+            try:
+                tables = find_tables(rotated)
+                results = _read_tables(rotated, _is_noisy(rotated), tables, deadline=deadline)
+                if results:
+                    logger.info('OCR strategy succeeded: rotated_grid_%d (rows=%d)', degrees, len(results))
+                    return results
+            except TableNotFoundError:
+                pass
+            results = _extract_via_spatial_ocr(rotated, deadline=deadline)
+            if results:
+                logger.info('OCR strategy succeeded: rotated_spatial_ocr_%d (rows=%d)', degrees, len(results))
+                return results
+
+    raise TableNotFoundError(
+        'Could not extract timetable rows using ruled-grid or borderless text-layout OCR.'
+    )
 
 
 def read_pages(paths, deadline=None):

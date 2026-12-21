@@ -266,6 +266,122 @@ class TesseractUploadTests(unittest.TestCase):
         self.assertGreaterEqual(sum(1 for r in parsed if r['departure_time']), 10)
         self.assertGreaterEqual(sum(1 for r in parsed if r['bus_code']), 15)
 
+    def test_borderless_timetable_falls_back_to_spatial_ocr(self):
+        """A timetable with NO visible table borders must still extract routes via spatial OCR."""
+        import tempfile
+        from PIL import Image, ImageDraw, ImageFont
+        from ocr.table_ocr import read_timetable
+
+        image = Image.new('L', (1050, 260), 255)
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=24)
+        rows_text = [
+            'No   Bus   Route                         Time',
+            '1    M1    Periyar, Mahal, Simmakkal     8.00am',
+            '2    K2    Thirunagar, Pasumalai         8.10am',
+            '3    F1    Anna Nagar, Mattuthavani      8.15am',
+        ]
+        for idx, line in enumerate(rows_text):
+            draw.text((30, 30 + idx * 55), line, font=font, fill=0)
+
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            image.save(tmp, 'PNG')
+            tmp_path = tmp.name
+        try:
+            raw_rows = read_timetable(tmp_path)
+            parsed = parse_rows(raw_rows, 'incoming', 'engineering')
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        self.assertGreaterEqual(len(parsed), 2)
+        self.assertTrue(any('spatial_ocr_fallback' in r['review_flags'] for r in parsed))
+        codes = {r['bus_code'] for r in parsed}
+        times = {r['departure_time'] for r in parsed}
+        self.assertTrue(codes & {'M1', 'K2', 'F1'}, f'Unexpected codes: {codes}')
+        self.assertTrue(times & {'08:00', '08:10', '08:15'}, f'Unexpected times: {times}')
+
+    def test_missing_outer_borders_uses_enhanced_projection_grid(self):
+        """A table with faint lines and missing outer left/right borders should extract cleanly."""
+        import tempfile
+        from PIL import Image, ImageDraw, ImageFont
+        from ocr.table_ocr import read_timetable
+
+        image = Image.new('L', (950, 300), 240)
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=24)
+        # Only horizontal dividers and internal vertical dividers (no outer left/right border)
+        for y in (30, 90, 150, 210, 270):
+            draw.line([(20, y), (930, y)], fill=110, width=2)
+        for x in (120, 240, 740):
+            draw.line([(x, 30), (x, 270)], fill=110, width=2)
+        cells = {
+            (0, 0): 'No', (0, 1): 'Bus', (0, 2): 'Route', (0, 3): 'Time',
+            (1, 0): '1', (1, 1): 'M1', (1, 2): 'Periyar, Mahal', (1, 3): '8.00am',
+            (2, 0): '2', (2, 1): 'N1', (2, 2): 'Park Town', (2, 3): '8.15am',
+            (3, 0): '3', (3, 1): 'F1', (3, 2): 'Anna Nagar', (3, 3): '8.20am',
+        }
+        xs = [25, 130, 250, 750]
+        for (r_idx, c_idx), text in cells.items():
+            draw.text((xs[c_idx], 48 + r_idx * 60), text, font=font, fill=20)
+
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            image.save(tmp, 'PNG')
+            tmp_path = tmp.name
+        try:
+            raw_rows = read_timetable(tmp_path)
+            parsed = parse_rows(raw_rows, 'incoming', 'engineering')
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        self.assertGreaterEqual(len(parsed), 2)
+        times = {r['departure_time'] for r in parsed}
+        self.assertTrue(times & {'08:00', '08:15', '08:20'}, f'Unexpected times: {times}')
+
+    def test_low_contrast_shadowed_timetable_extracts_rows(self):
+        """A shadowed / uneven-lighting mobile-like photo should still extract timetable rows."""
+        import tempfile
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+        from ocr.table_ocr import read_timetable
+
+        image = Image.new('L', (950, 280), 255)
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=24)
+        for y in (20, 80, 140, 200, 260):
+            draw.line([(20, y), (930, y)], fill=40, width=2)
+        for x in (20, 110, 230, 730, 930):
+            draw.line([(x, 20), (x, 260)], fill=40, width=2)
+        cells = {
+            (0, 0): 'No', (0, 1): 'Bus', (0, 2): 'Route', (0, 3): 'Time',
+            (1, 0): '1', (1, 1): 'M1', (1, 2): 'Periyar, Mahal', (1, 3): '8.00am',
+            (2, 0): '2', (2, 1): 'K1', (2, 2): 'Thirunagar, Pasumalai', (2, 3): '8.05am',
+            (3, 0): '3', (3, 1): 'F1', (3, 2): 'Anna Nagar', (3, 3): '8.15am',
+        }
+        xs = [35, 125, 245, 745]
+        for (r_idx, c_idx), text in cells.items():
+            draw.text((xs[c_idx], 38 + r_idx * 60), text, font=font, fill=35)
+
+        arr = np.array(image, dtype=np.float32)
+        # Apply a diagonal shadow gradient across the image
+        grad = np.linspace(0.45, 1.0, arr.shape[1], dtype=np.float32)
+        shadowed = np.clip(arr * grad[None, :], 0, 255).astype(np.uint8)
+
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            Image.fromarray(shadowed).save(tmp, 'PNG')
+            tmp_path = tmp.name
+        try:
+            raw_rows = read_timetable(tmp_path)
+            parsed = parse_rows(raw_rows, 'incoming', 'engineering')
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        self.assertGreaterEqual(len(parsed), 2)
+        times = {r['departure_time'] for r in parsed}
+        self.assertTrue(times & {'08:00', '08:05', '08:15'}, f'Unexpected times: {times}')
+
 
 class PdfConverterTests(unittest.TestCase):
     def test_iter_pdf_page_images_enforces_page_limit_and_forwards_poppler_path(self):
