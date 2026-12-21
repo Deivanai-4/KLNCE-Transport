@@ -620,7 +620,7 @@ class _UploadScheduleScreenState extends State<UploadScheduleScreen> {
                                   size: 20),
                           label: Text(
                             _isProcessing
-                                ? 'Server may be waking up, please wait…'
+                                ? 'Analyzing timetable & extracting routes…'
                                 : 'Extract Schedule with OCR',
                             style: const TextStyle(fontSize: 15),
                           ),

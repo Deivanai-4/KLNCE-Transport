@@ -146,3 +146,109 @@ def preprocess_image(
         del gray, deskewed, contrast_enhanced, filtered
         gc.collect()
 
+
+def correct_orientation(gray: np.ndarray, timeout: float = 10.0) -> tuple[np.ndarray, int]:
+    """
+    Detect 90/180/270 degree page rotation using Tesseract OSD (--psm 0) when EXIF
+    metadata is missing. Returns (rotated_gray, applied_degrees).
+    Safe no-op if OSD fails or confidence is low.
+    """
+    import re
+    import cv2
+
+    if gray is None or gray.size == 0 or min(gray.shape[:2]) < 100:
+        return gray, 0
+
+    try:
+        import pytesseract
+    except ImportError:
+        return gray, 0
+
+    try:
+        osd = pytesseract.image_to_osd(gray, config='--psm 0', timeout=max(2.0, float(timeout)))
+    except Exception:
+        return gray, 0
+
+    rot_match = re.search(r'Rotate:\s*(\d+)', osd or '')
+    conf_match = re.search(r'Orientation confidence:\s*([0-9.]+)', osd or '')
+    if not rot_match:
+        return gray, 0
+
+    degrees = int(rot_match.group(1)) % 360
+    confidence = float(conf_match.group(1)) if conf_match else 0.0
+    if degrees == 0 or confidence < 1.5:
+        return gray, 0
+
+    if degrees == 90:
+        return cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE), 90
+    if degrees == 180:
+        return cv2.rotate(gray, cv2.ROTATE_180), 180
+    if degrees == 270:
+        return cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE), 270
+    return gray, 0
+
+
+def enhance_for_ocr(gray: np.ndarray, min_long_side: int = 1100, max_long_side: int = 2200) -> np.ndarray:
+    """
+    Enhance low-resolution, shadowed, or mobile-camera timetable images:
+    1. Upscale low-resolution images so thin grid lines and Tamil glyphs are crisp.
+    2. Normalize uneven illumination/shadows via large-kernel background division.
+    3. Apply CLAHE contrast enhancement.
+    4. Apply light bilateral denoising to suppress camera grain while keeping edges.
+    """
+    import cv2
+    import numpy as np
+
+    if gray is None or gray.size == 0:
+        return gray
+
+    work = gray
+    h, w = work.shape[:2]
+    long_side = max(h, w)
+    if 0 < long_side < min_long_side:
+        scale = min(2.0, float(min_long_side) / float(long_side))
+        work = cv2.resize(work, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    elif long_side > max_long_side:
+        scale = float(max_long_side) / float(long_side)
+        work = cv2.resize(work, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    # Background illumination flattening (reduces shadows/glare on phone photos)
+    bg_kernel = max(21, (min(work.shape[:2]) // 20) | 1)
+    bg = cv2.GaussianBlur(work, (bg_kernel, bg_kernel), 0)
+    # Prevent division by zero and preserve dark ink on light paper
+    bg_safe = np.maximum(bg, 1).astype(np.float32)
+    normalized = np.clip((work.astype(np.float32) / bg_safe) * 245.0, 0, 255).astype(np.uint8)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(normalized)
+    denoised = cv2.bilateralFilter(enhanced, 5, 45, 45)
+    return deskew(denoised)
+
+
+def build_table_binary_variants(gray: np.ndarray):
+    """
+    Produce binary inverse threshold variants tuned for different timetable scans:
+    - 'adaptive_gaussian_soft': crisp digital screenshots & faint 1px HTML borders
+    - 'adaptive_mean_closed': mobile photos & broken/shadowed borders
+    """
+    import cv2
+
+    # Variant 1: gentle Gaussian adaptive threshold
+    v1 = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 21, 6
+    )
+    yield 'adaptive_gaussian_soft', v1
+
+    # Variant 2: mean adaptive threshold with directional close to bridge broken borders
+    v2 = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 10
+    )
+    h_close = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1))
+    v_close = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 7))
+    v2 = cv2.bitwise_or(
+        cv2.morphologyEx(v2, cv2.MORPH_CLOSE, h_close),
+        cv2.morphologyEx(v2, cv2.MORPH_CLOSE, v_close),
+    )
+    yield 'adaptive_mean_closed', v2
+
+
